@@ -1,0 +1,17 @@
+# Confirmation set for the G-ECCT ablation: judges the winner locked on gecct_dev, once. AWGN, 1 dB grid.
+# Not used for selection; not a formal test set either.
+name = "gecct_confirm"
+system = "../system/pusch_4prb_mcs9.toml"
+channels = ["awgn"]
+snr_db = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+seed_base = 93000000
+channel_seed_stride = 10000
+frames_per_point = 4096
+batch_size = 16
+shard_frames = 1024
+
+[evaluation]
+stop = "fixed"
+min_frames = 256
+target_block_errors = 100
+digest = "shard"

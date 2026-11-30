@@ -1,0 +1,20 @@
+# Contingency for the G-ECCT ablation: 6 layers with decoder lr 3e-4. Prepared before the main run so that
+# launching it does not change the source identity; run only if the planned trigger fires.
+name = "gecct_ablation_lr"
+max_hours = 12.0
+job_max_hours = 8.0
+
+[matrix]
+snr = ["wide", "high"]
+seed = [42, 43]
+
+[environments.main]
+python = ".conda/fm-receiver/bin/python"
+
+[[jobs]]
+name = "decoder_l6_{snr}_lr3e4_{seed}"
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/gecct_ablation/l6_{snr}_lr3e4.toml",
+           "--stage", "decoder", "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_args = ["--steps", "2", "--batch-size", "2", "--microbatch", "2", "--validation-frames", "4", "--eval-interval", "2"]

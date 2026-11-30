@@ -1,0 +1,69 @@
+# G-ECCT ablation, phase 1 (configuration only): depth x training Es/N0 range x seed, decoder stage only.
+# All decoders read B0 soft-detection LLRs; comparison on the gecct_dev development set.
+# Primary comparison: last.pt after a fixed step budget (best.pt is analysed separately).
+name = "gecct_ablation"
+max_hours = 30.0
+job_max_hours = 8.0
+
+[matrix]
+layers = [2, 4, 6]
+snr = ["wide", "high"]
+seed = [42, 43]
+
+[environments.main]
+python = ".conda/fm-receiver/bin/python"
+
+[[jobs]]
+name = "devset"
+command = ["scripts/make_dataset.py", "--testset", "{root}/configs/testsets/gecct_dev.toml",
+           "--output", "{output}", "--device", "cuda:0"]
+resume_when = "manifest.json"
+smoke_args = ["--frames-per-point", "4", "--points", "awgn:4,awgn:12"]
+
+[[jobs]]
+name = "confirmset"
+command = ["scripts/make_dataset.py", "--testset", "{root}/configs/testsets/gecct_confirm.toml",
+           "--output", "{output}", "--device", "cuda:0"]
+resume_when = "manifest.json"
+smoke_args = ["--frames-per-point", "4", "--points", "awgn:4,awgn:12"]
+
+[[jobs]]
+name = "decoder_l{layers}_{snr}_{seed}"
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/gecct_ablation/l{layers}_{snr}.toml",
+           "--stage", "decoder", "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_args = ["--steps", "2", "--batch-size", "2", "--microbatch", "2", "--validation-frames", "4", "--eval-interval", "2"]
+
+[[jobs]]
+name = "decoder_l2_wide_short_{seed}"
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/gecct_ablation/l2_wide_short.toml",
+           "--stage", "decoder", "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_args = ["--steps", "2", "--batch-size", "2", "--microbatch", "2", "--validation-frames", "4", "--eval-interval", "2"]
+
+[[jobs]]
+name = "eval_{seed}"
+deps = ["devset", "decoder_l2_wide_{seed}", "decoder_l2_high_{seed}", "decoder_l4_wide_{seed}", "decoder_l4_high_{seed}", "decoder_l6_wide_{seed}", "decoder_l6_high_{seed}", "decoder_l2_wide_short_{seed}"]
+artifacts = ["@round1/train_decoder_{seed}"]
+command = ["scripts/evaluate.py", "--output", "{output}", "--dataset", "{job:devset}", "--device", "cuda:0",
+           "--artifact-root", "{output}/../inputs",
+           "--receiver", "b0=b0",
+           "--receiver", "l2_wide=decoder:checkpoint={job:decoder_l2_wide_{seed}}/last.pt",
+           "--receiver", "l2_high=decoder:checkpoint={job:decoder_l2_high_{seed}}/last.pt",
+           "--receiver", "l4_wide=decoder:checkpoint={job:decoder_l4_wide_{seed}}/last.pt",
+           "--receiver", "l4_high=decoder:checkpoint={job:decoder_l4_high_{seed}}/last.pt",
+           "--receiver", "l6_wide=decoder:checkpoint={job:decoder_l6_wide_{seed}}/last.pt",
+           "--receiver", "l6_high=decoder:checkpoint={job:decoder_l6_high_{seed}}/last.pt",
+           "--receiver", "l2_wide_short=decoder:checkpoint={job:decoder_l2_wide_short_{seed}}/last.pt",
+           "--receiver", "hist_l2_wide=decoder:checkpoint=@round1/train_decoder_{seed}",
+           "--column", "training_seed={seed}"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+
+[[jobs]]
+name = "report"
+deps = ["eval_42", "eval_43"]
+gpu = false
+command = ["scripts/report.py", "--output", "{output}", "{job:eval_42}", "{job:eval_43}"]
