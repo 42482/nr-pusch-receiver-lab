@@ -1,0 +1,181 @@
+{
+  "overfit": {
+    "frames": 64,
+    "unique_frame_ids": 64,
+    "id_min": 0,
+    "id_max": 63
+  },
+  "validation": {
+    "frames": 4096,
+    "unique_frame_ids": 4096,
+    "id_min": 0,
+    "id_max": 4095
+  },
+  "environment_rebuild": {
+    "status": "passed",
+    "lock_sha256": "88cfdfdea2bf0edb64363976a86caa16c39d788b7e5a40bfeeb3856cee0f624f",
+    "locked_pip_packages": 87
+  },
+  "resume": {
+    "status": "passed",
+    "checkpoint_tensors_checked": 133,
+    "model_optimizer_rng_and_step": true,
+    "max_abs_difference": 1.4901161193847656e-08
+  },
+  "checkpoint_restore_label_free_inference": {
+    "status": "passed",
+    "label_files": 0,
+    "total_blocks": 64,
+    "bit_errors": 0,
+    "block_errors": 0,
+    "crc_failures": 0
+  },
+  "overfit_gates": {
+    "42": {
+      "step": 1300,
+      "validation": {
+        "mapper_bce": 0.010697449963444319,
+        "mapper_ber": 0.0008513621794871795,
+        "bit_errors": 0,
+        "block_errors": 0,
+        "crc_failures": 0,
+        "total_blocks": 64
+      },
+      "best_checkpoint_hashes": {
+        "best/ckpt-1300.index": "ce40f6afef041df4b9164ff7061a4561a05d70ebf9865906045fe721a41d74a0",
+        "best/ckpt-1300.data-00000-of-00001": "729883cd10645cc17083dac7b3a55dc3bae6d6837f09a34f2afe0731580a72ab"
+      }
+    },
+    "43": {
+      "step": 1400,
+      "validation": {
+        "mapper_bce": 0.009873020582092114,
+        "mapper_ber": 0.0008388421474358974,
+        "bit_errors": 0,
+        "block_errors": 0,
+        "crc_failures": 0,
+        "total_blocks": 64
+      },
+      "best_checkpoint_hashes": {
+        "best/ckpt-1400.index": "caaadf4bb87cb3fa02284e46e1da4681e8d6bc61477b677edc5900a48956535c",
+        "best/ckpt-1400.data-00000-of-00001": "bfccb524f0ac880283d5f543d435d6769bb8ca0b3dd54904a1a048b13dda3c73"
+      }
+    }
+  },
+  "native_probe": {
+    "status": "completed",
+    "environment": {
+      "prefix": ".conda/nrx-reference",
+      "base_prefix": ".conda/nrx-reference",
+      "executable": ".conda/nrx-reference/bin/python",
+      "python": "3.10.22 (main, Oct 29 2026, 20:33:25) [GCC 14.3.0]",
+      "tensorflow": "2.15.1",
+      "sionna": "0.18.0",
+      "numpy": "1.26.4",
+      "gpu_devices": [
+        "/device:GPU:0"
+      ],
+      "torch_imported": false
+    },
+    "pilot_and_grid_alignment": true,
+    "mapper_order_verified": true,
+    "native_inference_max_abs_difference": 0.0,
+    "parameters": 140246
+  },
+  "common_bp_oracle": {
+    "status": "completed",
+    "llr_sign": "log P(1)/P(0)",
+    "bit_errors": 0,
+    "total_bits": 54272,
+    "block_errors": 0,
+    "total_blocks": 64,
+    "crc_failures": 0,
+    "noise_energy": 0.0,
+    "noise_real_energy": 0.0,
+    "noise_imag_energy": 0.0,
+    "noise_samples": 0,
+    "ber": 0.0,
+    "bler": 0.0,
+    "measured_noise_variance": null
+  },
+  "tests": {
+    "passed": 29,
+    "gpu_skipped": 0,
+    "ruff": "passed",
+    "bash_syntax": "passed",
+    "main_pip_check": "passed"
+  },
+  "training_data_reproduction": {
+    "42": {
+      "frames": 320000,
+      "shards": 313,
+      "all_observation_and_label_hashes_match": true,
+      "generator": "frozen-20261116",
+      "export_worker": "controller"
+    },
+    "43": {
+      "frames": 320000,
+      "shards": 313,
+      "all_observation_and_label_hashes_match": true,
+      "generator": "frozen-20261116",
+      "export_worker": "worker"
+    }
+  },
+  "test_data_reproduction": {
+    "frames": 73728,
+    "shards": 72,
+    "all_observation_and_label_hashes_match": true,
+    "export_worker": "worker",
+    "physical_gpu_index": 2
+  },
+  "remote_probe": {
+    "worker": "worker",
+    "physical_gpu_index": 1,
+    "gpu_uuid": "worker-gpu1",
+    "cuda_tools": "12.2.140",
+    "probe": {
+      "status": "completed",
+      "environment": {
+        "prefix": "<worker-root>/.conda/nrx-reference",
+        "base_prefix": "<worker-root>/.conda/nrx-reference",
+        "executable": "<worker-root>/.conda/nrx-reference/bin/python",
+        "python": "3.10.22 (main, Oct 29 2026, 20:33:25) [GCC 14.3.0]",
+        "tensorflow": "2.15.1",
+        "sionna": "0.18.0",
+        "numpy": "1.26.4",
+        "gpu_devices": [
+          "/device:GPU:0"
+        ],
+        "torch_imported": false
+      },
+      "pilot_and_grid_alignment": true,
+      "mapper_order_verified": true,
+      "native_inference_max_abs_difference": 0.0,
+      "parameters": 140246
+    }
+  },
+  "four_group_smoke": {
+    "status": "passed",
+    "receivers": [
+      "b0",
+      "b1",
+      "b2",
+      "nrx"
+    ],
+    "frames": 64,
+    "same_input_hash": "10f30f565706b0895106132372eff66ff2d6d984d213df2eeab254f00b6bce41",
+    "frozen_checkpoint_source_checks": "enforced",
+    "interpretation": "interface validation only; overfit NRX weights"
+  },
+  "common_decoder_environment_across_nodes": {
+    "status": "matched",
+    "python": "3.11.15 (main, Jun 11 2026, 15:20:16) [GCC 14.3.0]",
+    "independent_prefix": true,
+    "versions": {
+      "torch": "2.11.0+cu128",
+      "sionna-no-rt": "2.2.0",
+      "numpy": "2.4.6",
+      "h5py": "3.16.0"
+    }
+  }
+}

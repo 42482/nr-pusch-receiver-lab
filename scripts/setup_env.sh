@@ -5,7 +5,7 @@ task_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 task_prefix="$task_root/.conda/fm-receiver"
 task_wheelhouse=""
 task_offline=false
-task_conda_spec="$task_root/conda-linux-64.lock"
+task_conda_spec="$task_root/environments/main/conda-linux-64.lock"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --prefix|--wheelhouse|--conda-lock)
@@ -43,7 +43,7 @@ export CONDA_REGISTER_ENVS=false CONDA_REPORT_ERRORS=false
 unset PYTHONPATH PYTHONHOME
 
 task_marker="$task_prefix/.fm-receiver-environment"
-task_fingerprint="$(cat "$task_root/conda-linux-64.lock" "$task_root/requirements.lock.txt" | sha256sum | cut -d ' ' -f 1)"
+task_fingerprint="$(cat "$task_root/environments/main/conda-linux-64.lock" "$task_root/environments/main/requirements.lock.txt" | sha256sum | cut -d ' ' -f 1)"
 if [[ -e "$task_prefix" ]]; then
     [[ -f "$task_prefix/conda-meta/history" && -f "$task_marker" ]] || {
         printf 'Refusing to reuse an unmanaged environment: %s\nChoose a new --prefix.\n' "$task_prefix" >&2
@@ -77,7 +77,7 @@ if [[ -n "$task_wheelhouse" ]]; then
     task_pip_flags+=(--no-index --find-links "$task_wheelhouse")
 fi
 "$task_python" -I -m pip install --disable-pip-version-check "${task_pip_flags[@]}" \
-    -r "$task_root/requirements.lock.txt"
+    -r "$task_root/environments/main/requirements.lock.txt"
 "$task_python" -I -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e "$task_root"
 "$task_python" -I -m pip check
 conda env config vars set --prefix "$task_prefix" PYTHONNOUSERSITE=1 >/dev/null

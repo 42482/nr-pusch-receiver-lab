@@ -5,12 +5,12 @@ import unittest
 import numpy as np
 import torch
 
-from fm_receiver.config import ExperimentConfig
+from fm_receiver.config import LinkConfig
 from fm_receiver.data.export import export_samples
 from fm_receiver.data.schema import ObservationBatch
 from fm_receiver.e2e_model import E2EModel
 from fm_receiver.evaluation.metrics import ErrorCounts
-from fm_receiver.evaluation.runner import compare_default, ofdm_loopback
+from fm_receiver.evaluation.link_checks import compare_default, ofdm_loopback
 from fm_receiver.runtime import seed_all, prepare_cache
 
 prepare_cache(Path(__file__).resolve().parents[1])
@@ -19,7 +19,7 @@ prepare_cache(Path(__file__).resolve().parents[1])
 class PuschTests(unittest.TestCase):
     def setUp(self):
         seed_all(42, "cpu")
-        self.config = ExperimentConfig()
+        self.config = LinkConfig()
         self.model = E2EModel(self.config, "cpu", 42)
 
     @torch.inference_mode()
@@ -66,7 +66,7 @@ class PuschTests(unittest.TestCase):
     @torch.inference_mode()
     def test_saved_samples_replay_with_partial_final_batch(self):
         config = replace(self.config, samples=replace(self.config.samples, num_frames=5),
-                         evaluation=replace(self.config.evaluation, batch_size=3))
+                         link_check=replace(self.config.link_check, batch_size=3))
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory) / "samples"
             checks = export_samples(config, "cpu", out, log=lambda message: None)

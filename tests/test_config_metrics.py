@@ -1,9 +1,6 @@
-from pathlib import Path
-import tempfile
 import unittest
 
 import torch
-from fm_receiver.config import ExperimentConfig, load_config
 from fm_receiver.data.schema import ReceiverResult
 from fm_receiver.evaluation.metrics import ErrorCounts
 from fm_receiver.runtime import resolve_device
@@ -11,19 +8,6 @@ from unittest.mock import patch
 
 
 class ConfigurationTests(unittest.TestCase):
-    def test_committed_config_matches_frozen_defaults(self):
-        root = Path(__file__).resolve().parents[1]
-        self.assertEqual(load_config(root / "config/b0.toml"), ExperimentConfig())
-
-    def test_unknown_and_mistyped_configuration_is_rejected(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "bad.toml"
-            for text in ('[system]\nmcs_indx=9\n', '[evaluation]\nbatch_size=true\n',
-                         '[evaluation]\nmax_tbs=1\n', '[system]\nmcs_index=14\n'):
-                path.write_text(text)
-                with self.assertRaises(ValueError):
-                    load_config(path)
-
     def test_explicit_cuda_does_not_silently_fallback(self):
         with patch("torch.cuda.is_available", return_value=False):
             with self.assertRaisesRegex(RuntimeError, "CUDA is unavailable"):

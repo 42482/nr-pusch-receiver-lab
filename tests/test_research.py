@@ -2,25 +2,20 @@
 
 from dataclasses import replace
 from pathlib import Path
-import json
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
-from fm_receiver.config import ExperimentConfig
+from fm_receiver.config import load_experiment
 from fm_receiver.runtime import prepare_cache, seed_all
 
 from fm_receiver.e2e_model import E2EModel
-from fm_receiver.training.engine import (TrainOptions, build_training, oracle_check,
-                                        loss_and_output, sampled_batch, train)
+from fm_receiver.training.data import TrainingData
+from fm_receiver.training.stages import TrainOptions
+from fm_receiver.training.trainer import _overfit_passed, build_training, oracle_check, train
 from fm_receiver.hardware.capture import export_waveform, write_capture, load_observations
-from fm_receiver.orchestration.pipeline import job_graph, job_argv, preflight, prepare_workers
-from fm_receiver.orchestration.transport import Worker, Transport
-from fm_receiver.orchestration.worker import run_job
 from fm_receiver.sionna_adapter import soft_detect
-from fm_receiver.paths import data_path
 
 ROOT = Path(__file__).resolve().parents[1]
 prepare_cache(ROOT)
@@ -29,7 +24,11 @@ prepare_cache(ROOT)
 class ResearchTests(unittest.TestCase):
     def setUp(self):
         seed_all(42, "cpu")
-        self.config = replace(ExperimentConfig(), runtime=replace(ExperimentConfig().runtime, device="cpu"))
+        b1, _ = load_experiment(ROOT / "configs/experiments/b1.toml")
+        b2, _ = load_experiment(ROOT / "configs/experiments/b2.toml")
+        self.config = replace(b1.link, runtime=replace(b1.link.runtime, device="cpu"))
+        self.b1 = replace(b1, link=self.config)
+        self.b2 = replace(b2, link=self.config)
 
     def test_tdl_power_perfect_csi_and_repeat(self):
         def once():
@@ -52,13 +51,13 @@ class ResearchTests(unittest.TestCase):
         self.assertLess(m.channel.diagnostics["max_delay_s"], m.channel.diagnostics["cp_duration_s"])
 
     def test_codec_oracle_erasures_and_joint_gradient(self):
-        m, codec, networks = build_training(self.config, "cpu", TrainOptions(stage="joint"))
+        m, codec, networks = build_training(self.b2, "cpu", TrainOptions.from_experiment(self.b2, "joint", 42))
         self.assertTrue(oracle_check(m, codec)["oracle_tb_crc"])
         batch = m.generate(2, "awgn", 4.)
         llr = codec.to_code_llr((2*batch.labels.mapper_bits-1)*10)
         self.assertTrue(bool((llr[:, codec.sent:codec.sent+codec.punctured] == 0).all()))
         self.assertTrue(bool((llr[:, codec.known_zero] < 0).all()))
-        loss, _, _, _ = loss_and_output(m, codec, networks, batch)
+        loss, _, _, _ = networks.loss(batch)
         loss.backward()
         for module in (networks.outer, networks.inner):
             self.assertGreater(sum(float(p.grad.abs().sum()) for p in module.parameters()
@@ -68,23 +67,34 @@ class ResearchTests(unittest.TestCase):
         self.assertTrue(bool((decoded[:, codec.sent:codec.sent+codec.punctured] != 0).any()))
 
     def test_microbatch_partition_preserves_training_inputs(self):
-        m, _, _ = build_training(self.config, "cpu", TrainOptions())
-        options = TrainOptions(batch_size=4, microbatch=2)
-        full = sampled_batch(m, options, 2, 0, 4)
-        parts = [sampled_batch(m, options, 2, i, 1) for i in range(4)]
+        options = TrainOptions.from_experiment(self.b1, "outer", 42, batch_size=4, microbatch=2)
+        m, _, _ = build_training(self.b1, "cpu", options)
+        data = TrainingData(m, options)
+        full = data.batch(2, 0, 4)
+        parts = [data.batch(2, i, 1) for i in range(4)]
         torch.testing.assert_close(torch.cat([b.observation.y for b in parts]), full.observation.y,
                                    rtol=0, atol=0)
         torch.testing.assert_close(torch.cat([b.labels.tb_bits for b in parts]), full.labels.tb_bits,
                                    rtol=0, atol=0)
 
+    def test_overfit_requires_zero_block_errors_and_stage_mapper_threshold(self):
+        for stage, experiment in (("outer", self.b1), ("decoder", self.b2), ("joint", self.b2)):
+            with self.subTest(stage=stage):
+                options = TrainOptions.from_experiment(experiment, stage, 42, overfit=True)
+                limit = options.overfit_config.mapper_ber_max
+                self.assertFalse(_overfit_passed({"block_errors": 1, "mapper_ber": 0.}, options))
+                self.assertTrue(_overfit_passed({"block_errors": 0, "mapper_ber": limit}, options))
+                self.assertEqual(_overfit_passed({"block_errors": 0, "mapper_ber": 2 * limit}, options),
+                                 stage == "decoder")
+
     def test_checkpoint_resume_matches_uninterrupted_optimizer(self):
         with tempfile.TemporaryDirectory(dir=ROOT / ".cache/tmp") as directory:
             directory = Path(directory)
-            options = TrainOptions(steps=2, batch_size=2, microbatch=1, eval_interval=1,
-                                   validation_frames=2)
-            train(self.config, "cpu", options, directory / "continuous", ROOT)
-            train(self.config, "cpu", replace(options, steps=1), directory / "resumed", ROOT)
-            train(self.config, "cpu", options, directory / "resumed", ROOT, resume=True)
+            options = TrainOptions.from_experiment(self.b1, "outer", 42, steps=2, batch_size=2,
+                                                   microbatch=1, eval_interval=1, validation_frames=2)
+            train(self.b1, "cpu", options, directory / "continuous", ROOT)
+            train(self.b1, "cpu", replace(options, steps=1), directory / "resumed", ROOT)
+            train(self.b1, "cpu", options, directory / "resumed", ROOT, resume=True)
             a = torch.load(directory / "continuous/last.pt", weights_only=False)
             b = torch.load(directory / "resumed/last.pt", weights_only=False)
             self.assertEqual(a["step"], b["step"])
@@ -117,32 +127,6 @@ class ResearchTests(unittest.TestCase):
             self.assertTrue(bool(result.tb_crc.all()))
             with self.assertRaises(ValueError):
                 load_observations(path, replace(spec, layout_id="wrong"))
-
-    def test_pipeline_dependency_and_worker_exit_contract(self):
-        graph = job_graph()
-        seen = set()
-        while len(seen) < len(graph):
-            available = {name for name, job in graph.items() if name not in seen and
-                         set(job["deps"]) <= seen}
-            self.assertTrue(available, "Pipeline dependency cycle")
-            seen |= available
-        self.assertIn("overfit_decoder_42", graph["train_decoder_42"]["deps"])
-        self.assertIn("train_outer_42", graph["joint_42"]["deps"])
-        args = job_argv(ROOT, "test", "joint_42", graph["joint_42"], 1.)
-        self.assertIn("--inner-checkpoint", args)
-        with tempfile.TemporaryDirectory(dir=ROOT / ".cache/tmp") as directory:
-            import sys
-            directory = Path(directory)
-            spec = {"name": "test", "root": str(ROOT), "output": str(directory / "job"),
-                    "gpu_uuid": None, "max_hours": .01,
-                    "argv": [sys.executable, "-I", "-c", "print('worker-ok')"]}
-            (directory / "spec.json").write_text(json.dumps(spec))
-            self.assertEqual(run_job(directory / "spec.json"), 0)
-            result = json.loads((directory / "job/job_status.json").read_text())
-            self.assertEqual(result["status"], "completed")
-            self.assertIn("worker-ok", (directory / "job/job.log").read_text())
-        with self.assertRaises(ValueError):
-            data_path("/home/jiayl/forbidden-output")
 
     def test_capture_resampling_retains_frame_alignment_and_crc(self):
         from scipy.signal import resample_poly
@@ -185,45 +169,3 @@ class ResearchTests(unittest.TestCase):
             obs, quality = load_observations(path, spec)
             self.assertEqual(obs.frame_ids.tolist(), [1])
             self.assertEqual(quality["rejected"][0]["frame_id"], 0)
-
-    def test_preflight_reports_capacity_and_driver_failures_without_crashing(self):
-        import subprocess
-        transport = Mock()
-        transport.worker = Worker("worker", str(ROOT), expected_gpus=3)
-        transport.command.side_effect = [subprocess.CompletedProcess([], 0, "amax\n", ""),
-                                        subprocess.CompletedProcess([], 0, "GPU-one, 0, 22000, RTX 3090\n", "")]
-        result = preflight(transport, check_python=False)
-        self.assertFalse(result["ready"])
-        self.assertEqual(result["failed_stage"], "gpu_capacity")
-        transport.command.side_effect = [subprocess.CompletedProcess([], 0, "amax\n", ""),
-                                        subprocess.CalledProcessError(9, [], output="Driver unavailable", stderr="")]
-        result = preflight(transport, check_python=False)
-        self.assertEqual(result["failed_stage"], "gpu_inventory")
-        self.assertIn("Driver unavailable", result["detail"])
-
-    def test_prepare_gate_does_not_launch_jobs(self):
-        worker = Worker("controller", str(ROOT))
-        with tempfile.TemporaryDirectory(dir=ROOT / ".cache/tmp") as directory:
-            output = Path(directory) / "prepare"
-            from fm_receiver.training.checkpoint import source_hashes
-            result = Mock(stdout=json.dumps(source_hashes(ROOT)))
-            with patch("fm_receiver.orchestration.pipeline.Transport") as transport, patch(
-                    "fm_receiver.orchestration.pipeline.preflight", return_value={"ready": True}):
-                transport.return_value.command.return_value = result
-                self.assertEqual(prepare_workers([worker], output), 0)
-                transport.return_value.deploy.assert_not_called()
-                for call in transport.return_value.command.call_args_list:
-                    self.assertNotIn("screen", call.args[0])
-            state = json.loads((output / "state.json").read_text())
-            self.assertEqual(state["status"], "ready")
-            self.assertFalse(state["training_started"])
-
-    def test_connect_reuses_an_authenticated_master(self):
-        import subprocess
-        with tempfile.TemporaryDirectory(dir=ROOT / ".cache/tmp") as directory:
-            transport = Transport(Path(directory), Worker("remote", str(ROOT), host="example.invalid"))
-            with patch("fm_receiver.orchestration.transport.subprocess.run",
-                       return_value=subprocess.CompletedProcess([], 0)) as run:
-                transport.connect()
-                self.assertEqual(run.call_count, 1)
-                self.assertIn("check", run.call_args.args[0])

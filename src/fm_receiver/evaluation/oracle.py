@@ -1,0 +1,63 @@
+"""Check dataset integrity and optionally decode labels with the common BP decoder."""
+
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from .metrics import ErrorCounts
+from ..builders import build_pusch
+from ..config.loader import link_from_dataset
+from ..data import shards
+from ..data.schema import ReceiverResult
+from ..paths import output_path, require_empty_output
+from ..runtime import resolve_device, seed_all
+
+
+def _check_layout(directory, manifest, adapter):
+    expected = adapter.metadata()
+    fields = ("layout_id", "num_ofdm_symbols", "fft_size", "num_bits_per_symbol", "tb_size",
+              "num_coded_bits", "num_data_re")
+    if manifest["layout_id"] != adapter.layout_id or any(
+            manifest["layout"].get(key) != expected[key] for key in fields):
+        raise ValueError("Dataset layout metadata differs from the configured PUSCH layout")
+    path = shards.verify_file(directory, manifest["layout_file"], manifest["layout_sha256"])
+    grid = shards.load_npz(path)
+    arrays = {"type_grid": adapter.type_grid, "pilots": adapter.resource_grid.pilot_pattern.pilots,
+              "data_re_indices": adapter.data_re_indices}
+    if any(not np.array_equal(grid.get(key), tensor.cpu().numpy()) for key, tensor in arrays.items()):
+        raise ValueError("Dataset layout arrays differ from the configured PUSCH layout")
+
+
+@torch.inference_mode()
+def check_dataset(directory, output, *, oracle=False, device="cpu"):
+    """Validate all shards and record the optional label-derived BP oracle counts."""
+    directory, output = Path(directory), output_path(output, directory)
+    require_empty_output(output)
+    manifest = shards.read_manifest(directory)
+    config = link_from_dataset(manifest["system_config"])
+    device = resolve_device(device)
+    seed_all(config.runtime.seed, device, config.runtime.cpu_threads)
+    components = build_pusch(config, device)
+    _check_layout(directory, manifest, components.adapter)
+    counts = ErrorCounts()
+    for _, _, truth in shards.dataset(directory, with_labels=True):
+        if oracle:
+            for start in range(0, len(truth["tb_bits"]), 16):
+                part = slice(start, start + 16)
+                llr = (torch.from_numpy(truth["mapper_bits"][part]).to(device).float() * 2 - 1) * 20
+                bits, crc = components.receiver.decoder(llr)
+                counts.update(torch.from_numpy(truth["tb_bits"][part]).to(device), ReceiverResult(bits, crc))
+    result = {"status": "completed", "kind": "dataset_check", "oracle": oracle,
+              "dataset_sha256": shards.sha256(directory / "manifest.json"), "layout_id": manifest["layout_id"],
+              "frames": manifest["frames"], "shards": len(manifest["shards"])}
+    if oracle:
+        result.update(llr_sign="log P(1)/P(0)", **counts.to_dict())
+        if counts.total_blocks != manifest["frames"] or any(
+                (counts.bit_errors, counts.block_errors, counts.crc_failures)):
+            result.update(status="failed", error="Oracle failed: LLR sign, mapper order or common decoder differs")
+    with shards.empty_output(output):
+        shards.write_json(output / "manifest.json", result)
+    if result["status"] == "failed":
+        raise ValueError(result["error"])
+    return result

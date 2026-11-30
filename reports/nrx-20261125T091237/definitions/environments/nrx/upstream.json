@@ -1,0 +1,9 @@
+{
+  "repository": "https://github.com/NVlabs/neural_rx.git",
+  "commit": "b22b9ceccb7a7eb953314ae9ada5e847f6028324",
+  "files": {
+    "utils/neural_rx.py": "fc6dc855ed0f61852a597ea4721bdf6f5215fed35d1ec76c9f782b9811b80205",
+    "config/nrx_rt_qpsk.cfg": "63fd3da8dc81ec8f68fc4426db2752d6f8b8860d88738acbb3f13d5a3b8019a2",
+    "LICENSE.txt": "23d5cc035c5a99633d72d5a29613b9a174e85025fba084750c543537e1c2e939"
+  }
+}

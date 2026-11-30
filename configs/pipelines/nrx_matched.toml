@@ -1,0 +1,119 @@
+name = "nrx_matched"
+max_hours = 24.0
+job_max_hours = 8.0
+
+[matrix]
+seed = [42, 43]
+
+[environments.main]
+python = ".conda/fm-receiver/bin/python"
+
+[environments.nrx]
+python = ".conda/nrx-reference/bin/python"
+path_prepend = [".conda/nrx-reference/lib/python3.10/site-packages/nvidia/cuda_nvcc/bin"]
+variables = { XLA_FLAGS = "--xla_gpu_cuda_data_dir={root}/.conda/nrx-reference/lib/python3.10/site-packages/nvidia/cuda_nvcc" }
+
+[[jobs]]
+name = "prepare"
+gpu = false
+requires = ["nrx"]
+command = ["scripts/nrx_prepare.py", "--experiment", "configs/experiments/nrx_matched.toml",
+           "--output", "{output}/experiment.json", "--portable"]
+
+[[jobs]]
+name = "data_overfit"
+deps = ["prepare"]
+command = ["scripts/make_dataset.py", "--experiment", "configs/experiments/nrx_matched.toml", "--stage", "nrx",
+           "--kind", "overfit", "--seed", "42", "--output", "{output}", "--device", "cuda:0"]
+resume_when = "manifest.json"
+smoke_args = ["--frames", "16"]
+
+[[jobs]]
+name = "data_validation"
+deps = ["prepare"]
+command = ["scripts/make_dataset.py", "--experiment", "configs/experiments/nrx_matched.toml", "--stage", "nrx",
+           "--kind", "validation", "--seed", "42", "--output", "{output}", "--device", "cuda:0"]
+resume_when = "manifest.json"
+smoke_args = ["--frames", "16"]
+
+[[jobs]]
+name = "oracle"
+deps = ["data_overfit"]
+command = ["scripts/check_dataset.py", "--dataset", "{job:data_overfit}", "--oracle",
+           "--output", "{output}", "--device", "cuda:0"]
+
+[[jobs]]
+name = "probe"
+deps = ["oracle"]
+environment = "nrx"
+command = ["scripts/nrx_worker.py", "probe", "--experiment", "{job:prepare}/experiment.json",
+           "--dataset", "{job:data_overfit}", "--output", "{output}"]
+
+[[jobs]]
+name = "overfit_{seed}"
+deps = ["probe"]
+environment = "nrx"
+requires = ["main"]
+command = ["scripts/nrx_worker.py", "train", "--experiment", "{job:prepare}/experiment.json",
+           "--dataset", "{job:data_overfit}", "--validation", "{job:data_overfit}",
+           "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}", "--overfit"]
+# Native training resumes from resume.json (written at the first checkpoint);
+# without it the output is archived and training restarts cleanly.
+resume_when = "resume.json"
+resume_args = ["--resume"]
+smoke_omit = ["--overfit"]
+smoke_args = ["--steps", "1"]
+
+[[jobs]]
+name = "data_train_{seed}"
+deps = ["overfit_42", "overfit_43"]
+command = ["scripts/make_dataset.py", "--experiment", "configs/experiments/nrx_matched.toml", "--stage", "nrx",
+           "--kind", "train", "--seed", "{seed}", "--output", "{output}", "--device", "cuda:0"]
+resume_when = "manifest.json"
+smoke_args = ["--frames", "16"]
+
+[[jobs]]
+name = "train_{seed}"
+deps = ["data_train_{seed}", "data_validation"]
+environment = "nrx"
+command = ["scripts/nrx_worker.py", "train", "--experiment", "{job:prepare}/experiment.json",
+           "--dataset", "{job:data_train_{seed}}", "--validation", "{job:data_validation}",
+           "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}"]
+# Native training resumes from resume.json (written at the first checkpoint);
+# without it the output is archived and training restarts cleanly.
+resume_when = "resume.json"
+resume_args = ["--resume"]
+smoke_args = ["--steps", "1"]
+
+[[jobs]]
+name = "testset"
+deps = ["train_42", "train_43"]
+command = ["scripts/make_dataset.py", "--testset", "configs/testsets/nrx_matched_test.toml",
+           "--output", "{output}", "--device", "cuda:0"]
+resume_when = "manifest.json"
+smoke_args = ["--frames-per-point", "4", "--points", "awgn:2,tdl-a:12"]
+
+[[jobs]]
+name = "predict_{seed}"
+deps = ["testset", "train_{seed}"]
+environment = "nrx"
+command = ["scripts/nrx_worker.py", "predict", "--experiment", "{job:prepare}/experiment.json",
+           "--dataset", "{job:testset}", "--checkpoint", "{job:train_{seed}}", "--output", "{output}", "--seed", "{seed}"]
+
+[[jobs]]
+name = "compare_{seed}"
+deps = ["predict_{seed}", "testset"]
+artifacts = ["@round1/train_outer_{seed}", "@round1/joint_{seed}"]
+command = ["scripts/evaluate.py", "--output", "{output}", "--dataset", "{job:testset}", "--device", "cuda:0",
+           "--artifact-root", "{output}/../inputs",
+           "--receiver", "b0=b0", "--receiver", "b1=b1:checkpoint=@round1/train_outer_{seed}",
+           "--receiver", "b2=b2:checkpoint=@round1/joint_{seed}",
+           "--receiver", "nrx=nrx:predictions={job:predict_{seed}}", "--column", "training_seed={seed}"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+
+[[jobs]]
+name = "report"
+deps = ["compare_42", "compare_43"]
+gpu = false
+command = ["scripts/report.py", "--output", "{output}", "{job:compare_42}", "{job:compare_43}"]

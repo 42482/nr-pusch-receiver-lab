@@ -1,0 +1,94 @@
+name = "round1"
+max_hours = 24.0
+job_max_hours = 8.0
+
+[matrix]
+seed = [42, 43]
+
+[environments.main]
+python = ".conda/fm-receiver/bin/python"
+
+[[jobs]]
+name = "offline"
+gpu = false
+command = ["scripts/x410_offline.py", "--output", "{output}"]
+
+[[jobs]]
+name = "tdl"
+command = ["scripts/validate_tdl.py", "--output", "{output}", "--device", "cuda:0"]
+smoke_args = ["--diagnostic"]
+
+[[jobs]]
+name = "testset"
+command = ["scripts/make_dataset.py", "--testset", "{root}/configs/testsets/round1_paired.toml",
+           "--output", "{output}", "--device", "cuda:0"]
+resume_when = "manifest.json"
+smoke_args = ["--frames-per-point", "4", "--points", "awgn:2,tdl-a:12"]
+
+[[jobs]]
+name = "overfit_outer_{seed}"
+deps = ["tdl"]
+prefer = "remote"
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/b1.toml", "--stage", "outer",
+           "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}", "--overfit"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_omit = ["--overfit"]
+smoke_args = ["--steps", "2", "--batch-size", "2", "--microbatch", "2", "--validation-frames", "4", "--eval-interval", "2"]
+
+[[jobs]]
+name = "train_outer_{seed}"
+deps = ["overfit_outer_{seed}"]
+prefer = "remote"
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/b1.toml", "--stage", "outer",
+           "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_args = ["--steps", "2", "--batch-size", "2", "--microbatch", "2", "--validation-frames", "4", "--eval-interval", "2"]
+
+[[jobs]]
+name = "overfit_decoder_{seed}"
+deps = ["tdl"]
+prefer = "remote"
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/b2.toml", "--stage", "decoder",
+           "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}", "--overfit"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_omit = ["--overfit"]
+smoke_args = ["--steps", "2", "--batch-size", "2", "--microbatch", "2", "--validation-frames", "4", "--eval-interval", "2"]
+
+[[jobs]]
+name = "train_decoder_{seed}"
+deps = ["overfit_decoder_{seed}"]
+prefer = "remote"
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/b2.toml", "--stage", "decoder",
+           "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_args = ["--steps", "2", "--batch-size", "2", "--microbatch", "2", "--validation-frames", "4", "--eval-interval", "2"]
+
+[[jobs]]
+name = "joint_{seed}"
+deps = ["train_outer_{seed}", "train_decoder_{seed}"]
+prefer = "remote"
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/b2.toml", "--stage", "joint",
+           "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}",
+           "--init", "outer={job:train_outer_{seed}}/best.pt", "--init", "inner={job:train_decoder_{seed}}/best.pt"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_args = ["--steps", "2", "--batch-size", "2", "--microbatch", "2", "--validation-frames", "4", "--eval-interval", "2"]
+
+[[jobs]]
+name = "compare_{seed}"
+deps = ["joint_{seed}", "testset"]
+command = ["scripts/evaluate.py", "--output", "{output}", "--dataset", "{job:testset}", "--device", "cuda:0",
+           "--receiver", "b0=b0", "--receiver", "b1=b1:checkpoint={job:train_outer_{seed}}/best.pt",
+           "--receiver", "b2=b2:checkpoint={job:joint_{seed}}/best.pt", "--column", "training_seed={seed}"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+
+[[jobs]]
+name = "report"
+deps = ["compare_42", "compare_43"]
+gpu = false
+command = ["scripts/report.py", "--output", "{output}", "{job:compare_42}", "{job:compare_43}"]

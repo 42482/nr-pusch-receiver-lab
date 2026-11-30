@@ -1,0 +1,8 @@
+name: nrx-reference
+channels:
+  - https://repo.anaconda.com/pkgs/main
+  - nodefaults
+dependencies:
+  - python=3.10
+  - pip
+# Exact platform packages and Python dependencies are recorded in the adjacent locks.

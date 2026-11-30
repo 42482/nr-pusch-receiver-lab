@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import traceback
 
-from .config import load_config, ExperimentConfig
+from .config import DEFAULT_LINK_CHECK, load_link_config
 from .runtime import prepare_cache, resolve_device, environment_snapshot, seed_all
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def _parser(kind):
     parser = argparse.ArgumentParser(description="Reproducible first-round NR PUSCH baseline")
-    parser.add_argument("--config", type=Path, default=ROOT / "config" / "b0.toml")
+    parser.add_argument("--config", type=Path, default=ROOT / DEFAULT_LINK_CHECK)
     parser.add_argument("--device", help="cpu, cuda:N or auto; defaults to config (cuda:0)")
     parser.add_argument("--seed", type=int, help="Override the evaluation payload/noise seed")
     parser.add_argument("--output", type=Path, help="New run directory; must not already exist")
@@ -37,22 +37,20 @@ def _parser(kind):
 def _overrides(config, args, kind):
     runtime = replace(config.runtime, device=args.device or config.runtime.device,
                       seed=config.runtime.seed if args.seed is None else args.seed)
-    evaluation = config.evaluation
+    link_check = replace(config.link_check, channel=args.channel or config.link_check.channel)
     if args.batch_size is not None:
-        evaluation = replace(evaluation, batch_size=args.batch_size)
+        link_check = replace(link_check, batch_size=args.batch_size)
     samples = config.samples
     if kind == "evaluate":
         for name in ("max_tbs", "min_tbs", "passthrough_tbs"):
             value = getattr(args, name)
             if value is not None:
-                evaluation = replace(evaluation, **{name: value})
+                link_check = replace(link_check, **{name: value})
     else:
         samples = replace(samples, seed=samples.seed if args.seed is None else args.seed,
                           num_frames=samples.num_frames if args.num_frames is None else args.num_frames,
                           snr_db=samples.snr_db if args.snr_db is None else args.snr_db)
-    channel = replace(config.channel, kind=args.channel or config.channel.kind)
-    return replace(config, runtime=runtime, evaluation=evaluation, samples=samples,
-                   channel=channel).validate()
+    return replace(config, runtime=runtime, link_check=link_check, samples=samples).validate()
 
 
 def _compare_run(run, previous):
@@ -83,13 +81,13 @@ def _run(kind, argv=None):
     prepare_cache(ROOT)
     run = None
     try:
-        config_path = args.config.resolve()
-        config = _overrides(load_config(config_path), args, kind)
+        requested, config_files = load_link_config(args.config)
+        config = _overrides(requested, args, kind)
         if args.output:
             from .paths import data_path
             data_path(args.output)
         from .evaluation.artifacts import RunArtifacts, write_json
-        run = RunArtifacts(ROOT, args.output, config_path, config, vars(args), kind)
+        run = RunArtifacts(ROOT, args.output, config_files, config, vars(args), kind)
         run.log(f"Run directory: {run.path}")
         device = resolve_device(config.runtime.device)
         run.save_environment(environment_snapshot(device))
@@ -97,7 +95,7 @@ def _run(kind, argv=None):
         import torch
         with torch.inference_mode():
             if kind == "evaluate":
-                from .evaluation.runner import evaluate
+                from .evaluation.link_checks import evaluate
                 summary = evaluate(config, device, run, args.scenario)
                 if args.scenario == "all":
                     from .data.export import export_samples
@@ -111,15 +109,13 @@ def _run(kind, argv=None):
             else:
                 from .data.export import export_samples
                 summary = {"checks": export_samples(config, device, run.path / "samples", run.log)}
-        baseline = ExperimentConfig()
-        full_profile = (config.channel == baseline.channel and
-                        config.system == baseline.system and config.dmrs == baseline.dmrs
-                        and config.receiver == baseline.receiver and config.evaluation == baseline.evaluation
-                        and config.samples == baseline.samples and config.runtime.seed == baseline.runtime.seed)
+        baseline, _ = load_link_config(ROOT / DEFAULT_LINK_CHECK)
+        full_profile = (config.runtime.seed == baseline.runtime.seed and
+                        replace(config, runtime=baseline.runtime, profile=baseline.profile) == baseline)
         accepted = (kind == "evaluate" and args.scenario == "all" and device.startswith("cuda")
                     and full_profile and run.manifest["dependency_check_passed"])
         run.finish("completed", device=device, formal_profile=full_profile,
-                   profile_id="b0-" + config.channel.kind,
+                   profile_id="b0-" + config.link_check.channel,
                    executed_on_gpu=device.startswith("cuda"),
                    gpu_validation_passed=accepted, milestone_accepted=accepted,
                    **summary)

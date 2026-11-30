@@ -1,0 +1,578 @@
+"""Native upstream NRX frontend and training, with NumPy-only file boundaries."""
+
+import argparse
+import importlib.metadata
+import importlib.util
+import os
+from pathlib import Path
+import random
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+import numpy as np
+
+from ..data.shards import (Reader, dataset, empty_output, load_npz, read_json, read_manifest, save_npz, sha256,
+                           verify_file, write_json, writer_lock)
+from ..paths import output_path, require_empty_output
+from ..provenance import changed_files
+from .environment import validate
+from .experiment import (experiment_fingerprint, implementation_record,
+                         validate_source_change)
+
+
+def configure(root, seed, device):
+    validate(root)
+    for name, relative in {"TMPDIR": "tmp", "XDG_CACHE_HOME": "xdg", "MPLCONFIGDIR": "matplotlib",
+                           "CUDA_CACHE_PATH": "cuda", "PIP_CACHE_DIR": "pip"}.items():
+        path = root / ".cache" / relative
+        path.mkdir(parents=True, exist_ok=True)
+        os.environ[name] = str(path)
+    if device == "cpu":
+        os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+    import tensorflow as tf
+    if tf.__version__ != "2.15.1" or np.__version__ != "1.26.4":
+        raise ValueError("NRX environment versions differ from the supported profile")
+    if sys.prefix != sys.base_prefix or not Path(sys.prefix).resolve().is_relative_to(root / ".conda"):
+        raise ValueError("NRX requires an independent project Conda prefix")
+    tf.config.threading.set_intra_op_parallelism_threads(4)
+    tf.config.threading.set_inter_op_parallelism_threads(2)
+    tf.config.experimental.enable_tensor_float_32_execution(False)
+    devices = tf.config.list_physical_devices("GPU")
+    if device != "cpu" and len(devices) != 1:
+        raise RuntimeError("NRX GPU worker requires exactly one visible GPU")
+    for item in devices:
+        tf.config.experimental.set_memory_growth(item, True)
+    random.seed(seed)
+    np.random.seed(seed)
+    tf.keras.utils.set_random_seed(seed)
+    tf.random.set_global_generator(tf.random.Generator.from_seed(seed))
+    if "torch" in sys.modules:
+        raise RuntimeError("TensorFlow worker must not import PyTorch")
+    return tf
+
+
+class Frontend:
+    def __init__(self, experiment, metadata, grid, tf):
+        self.tf = tf
+        from sionna.nr import PUSCHConfig, PUSCHTransmitter, PUSCHLSChannelEstimator
+        from sionna.mimo import StreamManagement
+        if importlib.metadata.version("sionna") != "0.18.0":
+            raise ValueError("NRX requires Sionna 0.18.0")
+        source = Path(experiment["sources"]["upstream"])
+        lock = experiment["sources"]["upstream_lock"]
+        for name, expected in lock["files"].items():
+            if sha256(source / name) != expected:
+                raise ValueError("Pinned upstream source changed")
+        spec = importlib.util.spec_from_file_location("nrx_upstream_core", source / "utils/neural_rx.py")
+        upstream = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(upstream)
+        dataset_config = metadata["system_config"]
+        c = experiment.get("system_config", dataset_config)
+        if any(c[key] != dataset_config[key] for key in ("system", "dmrs")):
+            raise ValueError("NRX experiment and dataset system or DMRS settings differ")
+        s, d = c["system"], c["dmrs"]
+        pc = PUSCHConfig()
+        for name, value in {"n_size_grid": s["n_size_bwp"], "subcarrier_spacing": s["subcarrier_spacing_khz"],
+                            "cyclic_prefix": s["cyclic_prefix"], "n_cell_id": s["n_cell_id"],
+                            "slot_number": s["slot_number"], "frame_number": s["frame_number"]}.items():
+            setattr(pc.carrier, name, value)
+        pc.n_size_bwp = s["n_size_bwp"]
+        pc.n_start_bwp = 0
+        pc.num_antenna_ports = pc.num_layers = 1
+        pc.precoding = "non-codebook"
+        pc.symbol_allocation = [0, s["num_ofdm_symbols"]]
+        pc.mapping_type = d["mapping_type"]
+        pc.n_rnti = s["n_rnti"]
+        pc.tb.mcs_table, pc.tb.mcs_index = s["mcs_table"], s["mcs_index"]
+        pc.tb.n_id = s["n_cell_id"]
+        for name in ("config_type", "type_a_position", "length", "additional_position", "num_cdm_groups_without_data", "n_scid"):
+            setattr(pc.dmrs, name, d[name])
+        pc.dmrs.dmrs_port_set = [d["port"]]
+        pc.dmrs.n_id = [s["n_cell_id"], s["n_cell_id"]]
+        pc.check_config()
+        tx = PUSCHTransmitter(pc, return_bits=False, output_domain="freq")
+        rg = tx.resource_grid
+        type_grid = rg.build_type_grid().numpy()
+        np.testing.assert_array_equal(type_grid, grid["type_grid"])
+        np.testing.assert_allclose(rg.pilot_pattern.pilots.numpy(), grid["pilots"], rtol=0, atol=1e-6)
+        indices = np.argwhere(type_grid[0, 0] == 0)
+        np.testing.assert_array_equal(indices, grid["data_re_indices"])
+        params = SimpleNamespace(mcs_index=[s["mcs_index"]], transmitters=[tx], pusch_configs=[[pc]],
+                                  mask_pilots=False, num_rx_antennas=1,
+                                  sm=StreamManagement(np.ones((1, 1), dtype=int), 1))
+        m = experiment["model"]
+        kwargs = dict(max_num_tx=1, num_it=m["iterations"], d_s=m["state_dim"],
+                      num_units_init=m["init_units"], num_units_agg=m["aggregate_units"],
+                      num_units_state=m["state_units"], num_units_readout=m["readout_units"],
+                      layer_demappers=None, layer_type_dense="dense", layer_type_conv=m["convolution"],
+                      layer_type_readout="dense", nrx_dtype=tf.float32)
+        self.training = upstream.CGNNOFDM(params, training=True, **kwargs)
+        self.training._cgnn.apply_multiloss = m["multiloss"]
+        self.inference = upstream.CGNNOFDM(params, training=False, **kwargs)
+        self.iterations = m["iterations"] if m["multiloss"] else 1
+        self.estimator = PUSCHLSChannelEstimator(rg, d["length"], d["additional_position"],
+                                               d["num_cdm_groups_without_data"], interpolation_type="nn")
+        self.indices = indices
+        self.layout_id = metadata["layout_id"]
+        layout = metadata["layout"]
+        symbols, fft_size, bits_per_symbol = (layout[key] for key in
+                                              ("num_ofdm_symbols", "fft_size", "num_bits_per_symbol"))
+        self.num_coded_bits = layout["num_coded_bits"]
+        marker = np.arange(symbols * fft_size * bits_per_symbol, dtype=np.float32).reshape(
+            1, 1, 1, symbols, fft_size, bits_per_symbol)
+        mapped = self.inference._rg_demapper(tf.constant(marker)).numpy().reshape(1, 1, -1)
+        expected = marker[0, 0, 0, indices[:, 0], indices[:, 1]].reshape(1, 1, -1)
+        np.testing.assert_array_equal(mapped, expected)
+        self._compiled_predict = tf.function(self._predict, input_signature=[
+            tf.TensorSpec([None, 1, 1, symbols, fft_size], tf.complex64)])
+
+    def inputs(self, y):
+        tf = self.tf
+        y = tf.convert_to_tensor(y, tf.complex64)
+        h, _ = self.estimator([y, tf.constant(.1, tf.float32)])
+        h = tf.transpose(h[:, 0, :, :1, 0], [0, 2, 4, 3, 1])
+        h = tf.concat([tf.math.real(h), tf.math.imag(h)], -1)
+        return y, h, tf.ones([tf.shape(y)[0], 1], tf.float32)
+
+    def loss(self, y, bits):
+        tf = self.tf
+        y, h, active = self.inputs(y)
+        loss, _ = self.training((y, h, active, [tf.cast(bits, tf.float32)], None,
+                                 tf.ones([tf.shape(y)[0], 1, 1], tf.float32)), [0])
+        return loss / self.iterations
+
+    def sync(self):
+        self.inference.set_weights(self.training.get_weights())
+
+    def _predict(self, y):
+        llr, _ = self.inference(self.inputs(y), [0])
+        return llr
+
+    def predict(self, y):
+        return self._compiled_predict(self.tf.convert_to_tensor(y, self.tf.complex64))
+
+    def build(self, y, bits):
+        self.loss(y, bits)
+        self.predict(y)
+        self.sync()
+
+
+def environment(tf):
+    return {"prefix": sys.prefix, "base_prefix": sys.base_prefix, "executable": sys.executable,
+            "python": sys.version, "tensorflow": tf.__version__,
+            "sionna": importlib.metadata.version("sionna"), "numpy": np.__version__,
+            "gpu_devices": [d.name for d in tf.config.list_logical_devices("GPU")],
+            "torch_imported": "torch" in sys.modules}
+
+
+def predict_dataset(frontend, path, output, checkpoint_id, implementation):
+    output.mkdir(parents=True, exist_ok=True)
+    manifest = {"status": "running", "layout_id": frontend.layout_id,
+                "dataset_sha256": sha256(path / "manifest.json"), "checkpoint": checkpoint_id, "shards": [],
+                **implementation}
+    write_json(output / "manifest.json", manifest)
+    filenames = set()
+    for shard, obs, _ in dataset(path):
+        stem = Path(shard["observations"]).name.removesuffix(".obs.npz")
+        name, suffix = f"{stem}.llr.npz", 1
+        while name in filenames:
+            name = f"{stem}-{suffix}.llr.npz"
+            suffix += 1
+        filenames.add(name)
+        values = [frontend.predict(obs["y"][i:i + 16]).numpy() for i in range(0, len(obs["y"]), 16)]
+        llr = np.concatenate(values).astype(np.float32)
+        check_logits(frontend, llr, len(obs["y"]))
+        save_npz(output / name, frame_ids=obs["frame_ids"], layout_id=np.asarray(frontend.layout_id), llr=llr)
+        manifest["shards"].append({"observations": shard["observations"], "predictions": name,
+                                   "sha256": sha256(output / name)})
+        manifest["heartbeat_epoch"] = time.time()
+        write_json(output / "manifest.json", manifest)
+    manifest.update(status="completed", heartbeat_epoch=time.time())
+    write_json(output / "manifest.json", manifest)
+
+
+def check_logits(frontend, logits, size):
+    if logits.shape != (size, 1, frontend.num_coded_bits) or not np.isfinite(logits).all():
+        raise ValueError("NRX output contract differs")
+
+
+def gate_counts(root, validation, predictions, output):
+    # Each gate evaluates fresh predictions and requires a fresh evaluator output directory.
+    with tempfile.TemporaryDirectory(prefix="gate-", dir=output) as temporary:
+        directory = Path(temporary) / "counts"
+        command = [str(root / ".conda/fm-receiver/bin/python"), "-I", str(root / "scripts/evaluate.py"),
+                   "--dataset", str(validation), "--receiver", f"nrx=nrx:predictions={predictions}",
+                   "--output", str(directory), "--device", "cpu"]
+        subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+        row, = read_json(directory / "metrics.json")
+        if row["receiver"] != "nrx":
+            raise ValueError("Expected NRX gate counts")
+        return {key: row[key] for key in ("bit_errors", "block_errors", "crc_failures", "total_blocks")}
+
+
+def train(args, root, experiment, frontend, train_data, tf, implementation):
+    args.output.mkdir(parents=True, exist_ok=True)
+    # One writer per training directory, as for PyTorch training.
+    with writer_lock(args.output):
+        return _train(args, root, experiment, frontend, train_data, tf, implementation)
+
+
+def _train(args, root, experiment, frontend, train_data, tf, implementation):
+    options = experiment["training"]
+    output = args.output
+    validation = Reader(args.validation)
+    if validation.manifest["layout_id"] != frontend.layout_id:
+        raise ValueError("NRX training and validation dataset layouts differ")
+    batch_size = options["batch_size"]
+    inputs = {"training": train_data.manifest, "validation": validation.manifest}
+    for role, manifest in inputs.items():
+        if any(shard["frames"] % batch_size for shard in manifest["shards"][:-1]):
+            raise ValueError(f"Every non-final NRX {role} shard must contain a multiple of batch_size={batch_size} frames")
+    if train_data.manifest["frames"] % batch_size:
+        raise ValueError(f"NRX training total frames must be a multiple of batch_size={batch_size}")
+    diagnostic_datasets = [role for role, manifest in inputs.items() if manifest.get("diagnostic") is True]
+    expected_inputs = {"training": ("train", options["steps"] * batch_size),
+                       "validation": ("validation", options["validation_frames"])}
+    dataset_mismatches = {}
+    for role, (kind, frames) in expected_inputs.items():
+        manifest = inputs[role]
+        dataset_identity = manifest.get("identity")
+        actual_kind = dataset_identity.get("kind") if isinstance(dataset_identity, dict) else None
+        actual = {"kind": actual_kind, "frames": manifest["frames"]}
+        expected = {"kind": kind, "frames": frames}
+        mismatches = {key: {"expected": expected[key], "actual": actual[key]}
+                      for key in expected if actual[key] != expected[key]}
+        if mismatches:
+            dataset_mismatches[role] = mismatches
+    # Historical descriptors omitted the overfit frame count and BER threshold.
+    overfit = experiment["data"].get("overfit", {"frames": 64, "mapper_ber_max": 1e-3})
+    identity = {"experiment": experiment_fingerprint(experiment), "seed": args.seed, "overfit": args.overfit,
+                "training_data": sha256(args.dataset / "manifest.json"),
+                "validation_data": sha256(args.validation / "manifest.json")}
+    state_path = output / "manifest.json"
+    pointer_path = output / "resume.json"
+    previous = {}
+    pointer = None
+    if state_path.exists():
+        if not args.resume:
+            raise ValueError("Training output exists; use resume")
+        previous = read_json(state_path)
+        if previous["identity"] != identity:
+            raise ValueError("Training restart identity differs")
+        # Without resume.json the run was interrupted before its first checkpoint: nothing is restored and it
+        # starts over in place, with source changes still checked against the interrupted attempt.
+        pointer = read_json(pointer_path) if pointer_path.exists() else None
+    recorded_hashes = previous.get("implementation_hashes", experiment["implementation"])
+    previous_hashes = pointer.get("implementation_hashes", recorded_hashes) if pointer is not None else recorded_hashes
+    current_hashes = implementation["implementation_hashes"]
+    current_provenance = implementation["provenance"]
+    changes = changed_files(previous_hashes, current_hashes)
+    validate_source_change("train", changes, args.allow_source_change)
+    resume_source_changes = previous.get("resume_source_changes", [])
+    previous_provenance = {"file_hashes": previous_hashes}
+    if previous.get("implementation_hashes") == previous_hashes:
+        previous_provenance = previous.get("provenance", previous_provenance)
+    obs, truth = train_data.fetch(0, batch_size)
+    frontend.build(obs["y"], truth["mapper_bits"])
+    optimizer = tf.keras.optimizers.AdamW(learning_rate=options["learning_rate"], weight_decay=options["weight_decay"])
+    optimizer.build(frontend.training.trainable_variables)
+    step_var = tf.Variable(0, dtype=tf.int64, trainable=False)
+    checkpoint = tf.train.Checkpoint(model=frontend.training, optimizer=optimizer, step=step_var,
+                                     generator=tf.random.get_global_generator())
+    # TF's own rotation could delete a prefix that resume.json still names after an interrupted save;
+    # old prefixes are pruned only once no committed record can reference them.
+    last = tf.train.CheckpointManager(checkpoint, str(output / "last"), max_to_keep=None)
+    best = tf.train.CheckpointManager(checkpoint, str(output / "best"), max_to_keep=None)
+    score, stale, elapsed = None, 0, 0.
+    best_path, best_hashes = None, {}
+    committed_step = None
+    micro = options["microbatch"]
+    if pointer is not None:
+        restored_micro = pointer["microbatch"]
+        if type(restored_micro) is not int or restored_micro <= 0 or options["batch_size"] % restored_micro:
+            raise ValueError("Restored microbatch must divide the effective batch size")
+        path = verified_checkpoint(output, pointer["checkpoint"], pointer["checkpoint_hashes"])
+        checkpoint.restore(str(path)).assert_existing_objects_matched()
+        committed_step = pointer["step"]
+        score, stale, elapsed = pointer["best_score"], pointer["stale"], pointer["elapsed_seconds"]
+        best_path, best_hashes = pointer["best_checkpoint"], pointer["best_checkpoint_hashes"]
+        micro = min(micro, restored_micro)
+        if any(changes.values()):
+            resume_source_changes.append({"step": pointer["step"], "source_changes": changes,
+                                          "previous_provenance": previous_provenance,
+                                          "provenance": current_provenance})
+        random.setstate(tuple_state(pointer["python_random"]))
+        n = pointer["numpy_random"]
+        np.random.set_state((n[0], np.asarray(n[1], np.uint32), n[2], n[3], n[4]))
+    elif previous and any(changes.values()):
+        resume_source_changes.append({"step": 0, "source_changes": changes, "previous_provenance": previous_provenance,
+                                      "provenance": current_provenance})
+    limits = args.steps or options["overfit_steps" if args.overfit else "steps"]
+    interval = options["overfit_eval_interval" if args.overfit else "eval_interval"]
+    started = time.monotonic()
+    stopped = []
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda number, frame: stopped.append(number))
+    state = {"status": "running", "identity": identity, "step": int(step_var.numpy()),
+             "best_score": score, "overfit": args.overfit, "options": options,
+             "resume_source_changes": resume_source_changes,
+             "formal_training": (not args.overfit and limits == options["steps"]
+                                 and not diagnostic_datasets and not dataset_mismatches),
+             "diagnostic_datasets": diagnostic_datasets, "dataset_mismatches": dataset_mismatches,
+             "environment": environment(tf), "model_parameters": frontend.training.count_params(),
+             **implementation}
+    restored_validation = None
+    if pointer is not None:
+        # Older pointers fall back to this record until a new pointer is committed.
+        state.update(implementation_hashes=previous_hashes, provenance=previous_provenance,
+                     best_checkpoint=best_path, best_checkpoint_hashes=best_hashes, microbatch=micro)
+        # Older pointers carry no validation record; the overfit gate is then decided at the next validation.
+        restored_validation = pointer.get("validation")
+        if restored_validation is not None:
+            state["validation"] = restored_validation
+        elif previous.get("step") == committed_step and "validation" in previous:
+            state["validation"] = previous["validation"]
+    write_json(state_path, state)
+
+    def gate_passed(metrics):
+        return (metrics is not None and metrics["mapper_ber"] <= overfit["mapper_ber_max"]
+                and metrics["total_blocks"] == overfit["frames"]
+                and all(metrics[k] == 0 for k in ("bit_errors", "block_errors", "crc_failures")))
+
+    def save(improved=False, validation=None):
+        nonlocal best_path, best_hashes, committed_step
+        step = int(step_var.numpy())
+        path = last.save(checkpoint_number=step)
+        if improved:
+            best_path = best.save(checkpoint_number=step)
+            best_path = str(Path(best_path).resolve().relative_to(output.resolve()))
+            best_hashes = checkpoint_hashes(output / best_path, output)
+        state.update(best_checkpoint=best_path, best_checkpoint_hashes=best_hashes)
+        n = np.random.get_state()
+        pointer = {"checkpoint": str(Path(path).resolve().relative_to(output.resolve())),
+                   "checkpoint_hashes": checkpoint_hashes(Path(path), output),
+                   "best_checkpoint": best_path, "best_checkpoint_hashes": best_hashes,
+                   "implementation_hashes": current_hashes,
+                   "step": step, "best_score": score,
+                   "stale": stale, "microbatch": micro, "elapsed_seconds": elapsed + time.monotonic() - started,
+                   "validation": validation,
+                   "python_random": random.getstate(), "numpy_random": [n[0], n[1].tolist(), n[2], n[3], n[4]]}
+        write_json(pointer_path, pointer)
+        committed_step = step
+        state.update(implementation_hashes=current_hashes, provenance=current_provenance)
+        recorded = read_json(state_path).get("best_checkpoint") if state_path.exists() else None
+        prune_checkpoints(output, {pointer["checkpoint"], best_path, recorded})
+
+    def make_step(part_size):
+        variables = frontend.training.trainable_variables
+
+        @tf.function
+        def update(y, target):
+            accumulated = [tf.zeros_like(v) for v in variables]
+            participating = [False] * len(variables)
+            loss_sum = tf.constant(0.)
+            for start in range(0, options["batch_size"], part_size):
+                with tf.GradientTape() as tape:
+                    loss = frontend.loss(y[start:start + part_size], target[start:start + part_size])
+                    loss = loss * part_size / options["batch_size"]
+                    tf.debugging.assert_all_finite(loss, "Nonfinite loss")
+                gradients = tape.gradient(loss, variables)
+                for i, gradient in enumerate(gradients):
+                    if gradient is not None:
+                        tf.debugging.assert_all_finite(gradient, "Nonfinite gradient")
+                        accumulated[i] += gradient
+                        participating[i] = True
+                loss_sum += loss
+            selected = [(g, v) for g, v, active in zip(accumulated, variables, participating) if active]
+            clipped, norm = tf.clip_by_global_norm([g for g, _ in selected], options["gradient_clip"])
+            tf.debugging.assert_positive(norm, "Missing gradients")
+            optimizer.apply_gradients(zip(clipped, [v for _, v in selected]))
+            return loss_sum
+        return update
+
+    update = make_step(micro)
+    metrics = restored_validation
+    try:
+        while int(step_var.numpy()) < limits:
+            # A resume can start after a stop condition was committed but before the status was written.
+            if args.overfit and gate_passed(metrics):
+                state.update(status="completed", overfit_passed=True)
+                break
+            if not args.overfit and stale >= options["patience"]:
+                state["status"] = "early_stopped"
+                break
+            if stopped or elapsed + time.monotonic() - started >= args.max_hours * 3600:
+                state["status"] = "interrupted" if stopped else "budget_exhausted"
+                break
+            index = int(step_var.numpy()) * options["batch_size"] % train_data.manifest["frames"]
+            obs, truth = train_data.fetch(index, options["batch_size"])
+            try:
+                update(tf.constant(obs["y"]), tf.constant(truth["mapper_bits"], tf.float32))
+            except tf.errors.ResourceExhaustedError:
+                if micro == 1:
+                    raise
+                micro //= 2
+                while options["batch_size"] % micro:
+                    micro -= 1
+                update = make_step(micro)
+                continue
+            step_var.assign_add(1)
+            step = int(step_var.numpy())
+            if step % interval == 0 or step == limits:
+                frontend.sync()
+                total_loss, errors, total_bits = 0., 0, 0
+                frames = validation.manifest["frames"]
+                for offset in range(0, frames, micro):
+                    obs, truth = validation.fetch(offset, min(micro, frames - offset))
+                    logits = frontend.predict(obs["y"])
+                    targets = tf.constant(truth["mapper_bits"], tf.float32)
+                    total_loss += float(tf.reduce_sum(tf.nn.sigmoid_cross_entropy_with_logits(labels=targets, logits=logits)))
+                    errors += int(tf.reduce_sum(tf.cast(tf.not_equal(logits > 0, targets > 0), tf.int64)))
+                    total_bits += int(np.prod(targets.shape))
+                value = total_loss / total_bits
+                improved = score is None or value < score
+                score, stale = (value, 0) if improved else (score, stale + 1)
+                metrics = {"mapper_bce": value, "mapper_ber": errors / total_bits}
+                if args.overfit:
+                    prediction_path = output / "gate_predictions"
+                    predict_dataset(frontend, args.validation, prediction_path, f"step-{step}", implementation)
+                    metrics.update(gate_counts(root, args.validation, prediction_path, output))
+                save(improved, metrics)
+                state.update(step=step, validation=metrics, best_score=score, microbatch=micro,
+                             elapsed_seconds=elapsed + time.monotonic() - started, heartbeat_epoch=time.time())
+                with (output / "history.jsonl").open("a") as stream:
+                    import json
+                    stream.write(json.dumps({"step": step, **metrics}) + "\n")
+                write_json(state_path, state)
+                print(f"NRX seed={args.seed} step={step}: BCE={value:.6g}, BER={metrics['mapper_ber']:.6g}", flush=True)
+                if args.overfit and gate_passed(metrics):
+                    state.update(status="completed", overfit_passed=True)
+                    break
+                if not args.overfit and stale >= options["patience"]:
+                    state["status"] = "early_stopped"
+                    break
+        else:
+            if not args.overfit:
+                state["status"] = "completed"
+            elif gate_passed(metrics):
+                state.update(status="completed", overfit_passed=True)
+            else:
+                state["status"] = "overfit_failed"
+        if int(step_var.numpy()) != committed_step:
+            save()
+    except BaseException as exc:
+        state.update(status="failed", error=str(exc))
+        raise
+    finally:
+        state.update(step=int(step_var.numpy()), elapsed_seconds=elapsed + time.monotonic() - started,
+                     heartbeat_epoch=time.time())
+        write_json(state_path, state)
+    return 0 if state["status"] in ("completed", "early_stopped") else 2
+
+
+def tuple_state(value):
+    return tuple(tuple_state(v) for v in value) if isinstance(value, list) else value
+
+
+def main(root):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("probe", "train", "predict"))
+    parser.add_argument("--experiment", type=Path, required=True)
+    parser.add_argument("--dataset", type=Path, required=True)
+    parser.add_argument("--validation", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument("--overfit", action="store_true")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--allow-source-change", action="store_true")
+    parser.add_argument("--steps", type=int)
+    parser.add_argument("--max-hours", type=float, default=8.)
+    args = parser.parse_args()
+    try:
+        args.output = output_path(args.output, *(path for path in (args.dataset, args.validation, args.checkpoint)
+                                                if path is not None))
+        if args.action in ("probe", "predict"):
+            require_empty_output(args.output)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    experiment = read_json(args.experiment)
+    source = Path(experiment["sources"]["upstream"])
+    if not source.is_absolute():
+        experiment["sources"]["upstream"] = str(args.experiment.resolve().parent / source)
+    implementation = implementation_record(root, experiment)
+    tf = configure(root, args.seed, args.device)
+    metadata = read_manifest(args.dataset)
+    layout_path = verify_file(args.dataset, metadata["layout_file"], metadata["layout_sha256"])
+    frontend = Frontend(experiment, metadata, load_npz(layout_path), tf)
+    if args.action in ("probe", "train"):
+        reader = Reader(args.dataset)
+        if args.action == "train":
+            return train(args, root, experiment, frontend, reader, tf, implementation)
+        size = min(experiment["training"]["batch_size"], metadata["shards"][0]["frames"])
+        obs, truth = reader.fetch(0, size)
+        frontend.build(obs["y"], truth["mapper_bits"])
+        logits = frontend.predict(obs["y"]).numpy()
+        direct = frontend.inference(frontend.inputs(obs["y"]), [0])[0].numpy()
+        np.testing.assert_allclose(logits, direct, rtol=1e-4, atol=1e-5)
+        check_logits(frontend, logits, len(obs["y"]))
+        with empty_output(args.output):
+            write_json(args.output / "manifest.json", {"status": "completed", "environment": environment(tf),
+                       "pilot_and_grid_alignment": True, "mapper_order_verified": True,
+                       "native_inference_max_abs_difference": float(np.max(np.abs(logits-direct))),
+                       "parameters": frontend.training.count_params(), **implementation})
+    else:
+        # Inference deliberately never opens label files.
+        first = next(dataset(args.dataset))[1]
+        frontend.predict(first["y"][:1])
+        checkpoint = tf.train.Checkpoint(model=frontend.inference)
+        saved = read_json(args.checkpoint / "manifest.json")
+        path = saved.get("best_checkpoint")
+        if not path:
+            raise ValueError("No committed best NRX checkpoint")
+        if saved["identity"]["experiment"] != experiment_fingerprint(experiment):
+            raise ValueError("Inference experiment differs from training")
+        path = verified_checkpoint(args.checkpoint, path, saved["best_checkpoint_hashes"])
+        checkpoint.restore(str(path)).assert_existing_objects_matched().expect_partial()
+        with empty_output(args.output):
+            predict_dataset(frontend, args.dataset, args.output, str(path), implementation)
+    return 0
+
+
+def checkpoint_hashes(prefix, base):
+    prefix, base = Path(prefix).resolve(), Path(base).resolve()
+    if prefix == base or not prefix.is_relative_to(base):
+        raise ValueError("TensorFlow checkpoint prefix is outside the checkpoint directory")
+    files = [path for path in prefix.parent.iterdir() if path.name.startswith(prefix.name + ".") and path.is_file()]
+    if any(not path.resolve().is_relative_to(base) for path in files):
+        raise ValueError("TensorFlow checkpoint file is outside the checkpoint directory")
+    if len(files) < 2:
+        raise ValueError("Incomplete TensorFlow checkpoint")
+    return {str(path.relative_to(base)): sha256(path) for path in files}
+
+
+CHECKPOINT_FILE = re.compile(r"(ckpt-\d+)\.(index|data-\d+-of-\d+)")
+
+
+def prune_checkpoints(output, keep):
+    """Remove TF checkpoint prefixes under last/ and best/ that no committed record references."""
+    for directory in ("last", "best"):
+        folder = Path(output) / directory
+        if not folder.is_dir():
+            continue
+        for path in folder.iterdir():
+            match = CHECKPOINT_FILE.fullmatch(path.name)
+            if match and f"{directory}/{match.group(1)}" not in keep:
+                path.unlink()
+
+
+def verified_checkpoint(base, name, hashes):
+    prefix = (base / name).resolve()
+    if checkpoint_hashes(prefix, base) != hashes:
+        raise ValueError(f"TensorFlow checkpoint files or digests differ: {name}")
+    return prefix

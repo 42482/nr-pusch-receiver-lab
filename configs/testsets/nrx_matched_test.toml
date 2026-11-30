@@ -1,0 +1,15 @@
+name = "nrx_matched_test"
+system = "../system/pusch_4prb_mcs9.toml"
+channels = ["awgn", "tdl-a"]
+snr_db = [-4, -2, 0, 2, 4, 6, 8, 10, 12]
+seed_base = 91000000
+channel_seed_stride = 10000
+frames_per_point = 4096
+batch_size = 16
+shard_frames = 1024
+
+[evaluation]
+stop = "fixed"
+min_frames = 256
+target_block_errors = 100
+digest = "shard"

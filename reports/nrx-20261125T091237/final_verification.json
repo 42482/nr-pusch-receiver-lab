@@ -1,0 +1,15 @@
+{
+  "status": "verified",
+  "controller_jobs_completed": 15,
+  "comparison_rows": 144,
+  "test_frames": 73728,
+  "frames_per_point": 4096,
+  "paired_input_hashes_across_receivers_and_seeds": true,
+  "b0_error_counts_identical_across_nodes": true,
+  "legacy_checkpoint_hashes_preserved": true,
+  "nrx_best_checkpoint_hashes_verified": true,
+  "frozen_implementation_unchanged": true,
+  "experiment_fingerprint": "3655c84149834f065fba4dc94330432e0477dbe12930533bb1bae41790bc9c0a",
+  "plot_script_sha256": "95eb4c5e44f6e96544dc79a608be3dd43ace4d28afda17702c6b70f476617ca0",
+  "source_archive_sha256": "a98da0b9c41d15f95efe138fe84563631371317efd6ea9f6d093531b527e0835"
+}

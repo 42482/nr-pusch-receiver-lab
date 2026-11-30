@@ -6,7 +6,7 @@ from sionna.phy.nr import PUSCHConfig, PUSCHTransmitter, PUSCHReceiver, PUSCHLSC
 from sionna.phy.mimo import StreamManagement
 from sionna.phy.ofdm import LinearDetector
 
-from .config import ExperimentConfig
+from .config import LinkConfig
 from .decoders.tb import build_tb_decoder
 from .receivers.baseline import BaselineReceiver
 from .sionna_adapter import PuschAdapter, require_sionna_version
@@ -19,10 +19,10 @@ class PuschComponents:
     default_receiver: PUSCHReceiver
 
 
-def build_pusch(config: ExperimentConfig, device: str) -> PuschComponents:
+def build_pusch(config: LinkConfig, device: str) -> PuschComponents:
     config.validate()
     require_sionna_version()
-    s, d, r = config.system, config.dmrs, config.receiver
+    s, d, r = config.system, config.dmrs, config.baseline
     pc = PUSCHConfig()
     pc.carrier.n_size_grid = s.n_size_bwp
     pc.carrier.subcarrier_spacing = s.subcarrier_spacing_khz

@@ -2,6 +2,7 @@
 """Synthetic IQ contract demo; this script never opens RF hardware."""
 
 import argparse
+from dataclasses import replace
 from pathlib import Path
 import numpy as np
 import torch
@@ -11,18 +12,22 @@ from fm_receiver.runtime import prepare_cache, seed_all
 def main():
     root = Path(__file__).resolve().parents[1]
     prepare_cache(root)
-    from fm_receiver.config import load_config
+    from fm_receiver.config import DEFAULT_LINK_CHECK, load_link_config
     from fm_receiver.e2e_model import E2EModel
     from fm_receiver.hardware.capture import export_waveform, write_capture, load_observations
-    from fm_receiver.evaluation.artifacts import write_json
+    from fm_receiver.evaluation.artifacts import save_run_config, write_json
     from fm_receiver.paths import data_path
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--config", type=Path, default=root / DEFAULT_LINK_CHECK)
     args = parser.parse_args()
     out = data_path(args.output)
     out.mkdir(parents=True, exist_ok=False)
-    seed_all(44, "cpu")
-    model = E2EModel(load_config(root / "config/b0.toml"), "cpu", 44)
+    config, config_files = load_link_config(args.config)
+    config = replace(config, runtime=replace(config.runtime, device="cpu", seed=44))
+    save_run_config(out, config_files, config)
+    seed_all(config.runtime.seed, "cpu", config.runtime.cpu_threads)
+    model = E2EModel(config, "cpu", config.runtime.seed)
     batch = model.generate(8, "passthrough")
     iq, spec = export_waveform(model, batch, out / "transmit")
     padding = 19

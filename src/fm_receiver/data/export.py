@@ -18,8 +18,8 @@ def export_samples(config, device, directory, log=print):
     generated = 0
     pilot_grid = None
     while generated < config.samples.num_frames:
-        size = min(config.evaluation.batch_size, config.samples.num_frames - generated)
-        batch = model.generate(size, config.channel.kind, config.samples.snr_db)
+        size = min(config.link_check.batch_size, config.samples.num_frames - generated)
+        batch = model.generate(size, config.link_check.channel, config.samples.snr_db)
         result = model.receiver(batch.observation)
         adapter.validate_mapping(batch.labels.mapper_bits, batch.tx_grid)
         values = {"frame_ids": batch.observation.frame_ids,
@@ -42,7 +42,7 @@ def export_samples(config, device, directory, log=print):
                   resource_type_grid=adapter.type_grid.numpy(), pilot_grid=pilot_grid)
     np.savez_compressed(directory / "samples.npz", **arrays)
     metadata = {"schema_version": 1, "num_frames": generated, "seed": config.samples.seed,
-                "channel": config.channel.kind,
+                "channel": config.link_check.channel,
                 "snr_db": config.samples.snr_db, "snr_definition": "data-symbol Es/N0",
                 "device": device, "layout": adapter.metadata(),
                 "fields": {key: {"shape": list(v.shape), "dtype": str(v.dtype)} for key, v in arrays.items()},
@@ -63,8 +63,8 @@ def export_samples(config, device, directory, log=print):
         ids = saved["data_re_indices"]
         if not np.array_equal(np.argwhere(saved["data_mask"]), ids):
             raise AssertionError("Stored data coordinates and mask disagree")
-        for start in range(0, generated, config.evaluation.batch_size):
-            stop = min(start + config.evaluation.batch_size, generated)
+        for start in range(0, generated, config.link_check.batch_size):
+            stop = min(start + config.link_check.batch_size, generated)
             y = torch.from_numpy(saved["y"][start:stop]).to(device)
             no = torch.from_numpy(saved["no"][start:stop]).to(device)[:, None, None]
             observation = ObservationBatch(torch.from_numpy(saved["frame_ids"][start:stop]),

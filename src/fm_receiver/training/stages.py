@@ -1,0 +1,57 @@
+"""Training options and the behavior of each training stage."""
+
+from dataclasses import dataclass, fields, replace
+
+from ..config import Experiment, OverfitConfig, StageConfig
+
+
+@dataclass(frozen=True)
+class TrainingStage:
+    networks: tuple[str, ...]
+    front: str
+    score_metrics: tuple[str, ...]
+    check_mapper_ber: bool
+    required_init: tuple[str, ...] = ()
+
+
+STAGES = {
+    "outer": TrainingStage(("outer",), "outer", ("mapper_bce",), check_mapper_ber=True),
+    "decoder": TrainingStage(("inner",), "soft_detection", ("bler", "loss"), check_mapper_ber=False),
+    "joint": TrainingStage(("outer", "inner"), "outer", ("bler", "loss"),
+                           check_mapper_ber=True, required_init=("outer", "inner")),
+}
+
+
+@dataclass(frozen=True, kw_only=True)
+class TrainOptions(StageConfig):
+    stage: str
+    seed: int
+    overfit: bool
+    overfit_config: OverfitConfig
+    weight_decay: float
+    gradient_clip: float
+    stage_overrides: dict
+
+    @classmethod
+    def from_experiment(cls, experiment: Experiment, stage: str, seed: int, *,
+                        overfit=False, **overrides):
+        training = experiment.training
+        if training is None or stage not in training.stages:
+            raise ValueError(f"Experiment {experiment.label!r} has no stage {stage!r}")
+        config = training.stages[stage]
+        if overfit:
+            config = replace(config, steps=training.overfit.max_steps,
+                             eval_interval=training.overfit.eval_interval)
+        config = replace(config, **overrides)
+        return cls(**{item.name: getattr(config, item.name) for item in fields(StageConfig)},
+                   stage=stage, seed=seed, overfit=overfit, overfit_config=training.overfit,
+                   weight_decay=training.weight_decay, gradient_clip=training.gradient_clip,
+                   stage_overrides=overrides).validate()
+
+    def validate(self):
+        super().validate()
+        if self.seed < 0:
+            raise ValueError("Training seed must be nonnegative")
+        if self.overfit and self.overfit_config.frames % self.batch_size:
+            raise ValueError("Overfit effective batch size must divide the fixed frame pool")
+        return self

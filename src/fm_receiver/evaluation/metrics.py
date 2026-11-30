@@ -2,6 +2,21 @@ from dataclasses import asdict, dataclass
 import math
 
 
+def noise_totals(noise):
+    return (float(noise.abs().square().double().sum().item()),
+            float(noise.real.square().double().sum().item()),
+            float(noise.imag.square().double().sum().item()), noise.numel())
+
+
+def wilson95(errors, total):
+    z = 1.959963984540054
+    p = errors / total
+    scale = 1 + z*z/total
+    centre = (p + z*z/(2*total)) / scale
+    half = z * math.sqrt(p*(1-p)/total + z*z/(4*total*total)) / scale
+    return {"bler_wilson95_lower": max(0., centre - half), "bler_wilson95_upper": min(1., centre + half)}
+
+
 @dataclass
 class ErrorCounts:
     bit_errors: int = 0
@@ -30,10 +45,13 @@ class ErrorCounts:
         self.total_blocks += errors.numel() // errors.shape[-1]
         self.crc_failures += int((~result.tb_crc.bool()).sum().item())
         if noise is not None:
-            self.noise_energy += float(noise.abs().square().double().sum().item())
-            self.noise_real_energy += float(noise.real.square().double().sum().item())
-            self.noise_imag_energy += float(noise.imag.square().double().sum().item())
-            self.noise_samples += noise.numel()
+            self.add_noise(*noise_totals(noise))
+
+    def add_noise(self, energy, real_energy, imag_energy, samples):
+        self.noise_energy += energy
+        self.noise_real_energy += real_energy
+        self.noise_imag_energy += imag_energy
+        self.noise_samples += samples
 
     def to_dict(self):
         result = asdict(self)

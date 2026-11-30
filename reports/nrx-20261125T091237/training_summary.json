@@ -1,0 +1,75 @@
+{
+  "42": {
+    "status": "completed",
+    "step": 20000,
+    "best_score": 0.2198582528932699,
+    "best_checkpoint": "best/ckpt-19500",
+    "best_checkpoint_hashes": {
+      "best/ckpt-19500.index": "c670406b2978994116b747380c90d8b591809f15df3f76d79d6da7345474f271",
+      "best/ckpt-19500.data-00000-of-00001": "c863880139d829bb0dae5fb8accc24016ea1ee3059dd789afb9fcda368783135"
+    },
+    "validation": {
+      "mapper_bce": 0.22357309740026465,
+      "mapper_ber": 0.09722743890224358
+    },
+    "elapsed_seconds": 1954.509226465132,
+    "model_parameters": 140246,
+    "identity": {
+      "experiment": "3655c84149834f065fba4dc94330432e0477dbe12930533bb1bae41790bc9c0a",
+      "seed": 42,
+      "overfit": false,
+      "training_data": "9a036537ae17e5469c6fb2a1abccb1655982e59da43359c7a7b236e24b39d70a",
+      "validation_data": "73f16111b74039cad4b53757448d5f1d5290052b5cca9c4c0d73901243129f5d"
+    },
+    "formal_training": true,
+    "worker": "controller",
+    "best_step": 19500,
+    "environment": {
+      "python": "3.10.22 (main, Oct 29 2026, 20:33:25) [GCC 14.3.0]",
+      "tensorflow": "2.15.1",
+      "sionna": "0.18.0",
+      "numpy": "1.26.4",
+      "gpu_devices": [
+        "/device:GPU:0"
+      ],
+      "torch_imported": false
+    }
+  },
+  "43": {
+    "status": "completed",
+    "step": 20000,
+    "best_score": 0.21496850910434426,
+    "best_checkpoint": "best/ckpt-19750",
+    "best_checkpoint_hashes": {
+      "best/ckpt-19750.index": "4345510ddafb8099cbfc3fc4eaa7f798d23af8600629b9232bb0a20186d45693",
+      "best/ckpt-19750.data-00000-of-00001": "4b5c041e5b58061a91586209485f4004d8e7f5d0e75958de548e89ecabbac9c3"
+    },
+    "validation": {
+      "mapper_bce": 0.21624482679808119,
+      "mapper_ber": 0.09375939002403846
+    },
+    "elapsed_seconds": 1300.919636999024,
+    "model_parameters": 140246,
+    "identity": {
+      "experiment": "3655c84149834f065fba4dc94330432e0477dbe12930533bb1bae41790bc9c0a",
+      "seed": 43,
+      "overfit": false,
+      "training_data": "ff3e5b5506b037aa821163f7f05694cef9ba8a3ef6c4f2d733403d2fd1e8f29c",
+      "validation_data": "73f16111b74039cad4b53757448d5f1d5290052b5cca9c4c0d73901243129f5d"
+    },
+    "formal_training": true,
+    "worker": "worker",
+    "best_step": 19750,
+    "environment": {
+      "python": "3.10.22 (main, Oct 29 2026, 20:33:25) [GCC 14.3.0]",
+      "tensorflow": "2.15.1",
+      "sionna": "0.18.0",
+      "numpy": "1.26.4",
+      "gpu_devices": [
+        "/device:GPU:0"
+      ],
+      "torch_imported": false
+    },
+    "remote_gpu_uuid": "worker-gpu1"
+  }
+}

@@ -1,0 +1,5 @@
+label = "b0"
+system = "../system/pusch_4prb_mcs9.toml"
+
+[receiver]
+kind = "b0"

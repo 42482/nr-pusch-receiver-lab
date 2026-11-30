@@ -1,0 +1,14 @@
+# Copy to workers.local.toml (ignored by Git) and fill in your own hosts and paths.
+[[workers]]
+name = "controller"
+host = "local"
+root = "/path/to/nr-pusch-receiver-lab"
+expected_gpus = 1
+
+[[workers]]
+name = "worker"
+host = "worker.example"
+# user = "login"            # optional; defaults to the SSH login for this host
+port = 22
+root = "/path/to/nr-pusch-receiver-lab-worker"
+expected_gpus = 3

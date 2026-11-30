@@ -24,7 +24,7 @@ base = (root / '.cache/conda-base.export').read_text()
 packages = (root / '.cache/pip.export').read_text().splitlines()
 assert '@EXPLICIT' in base
 public = {line.rsplit('#', 1)[-1]: line for line in
-          (root / 'conda-linux-64.lock').read_text().splitlines() if line.startswith('https://')}
+          (root / 'environments/main/conda-linux-64.lock').read_text().splitlines() if line.startswith('https://')}
 lines = []
 for line in base.splitlines():
     if line and not line.startswith(('#', '@')):
@@ -49,7 +49,7 @@ header = ('# Linux x86_64 / CPython 3.11.15 / PyTorch CUDA 12.8.\n'
           '# Regenerate intentionally with scripts/export_env.sh.\n'
           '--index-url https://pypi.org/simple\n'
           '--extra-index-url https://download.pytorch.org/whl/cu128\n\n')
-(root / 'conda-linux-64.lock').write_text(base)
-(root / 'requirements.lock.txt').write_text(header + '\n'.join(packages) + '\n')
+(root / 'environments/main/conda-linux-64.lock').write_text(base)
+(root / 'environments/main/requirements.lock.txt').write_text(header + '\n'.join(packages) + '\n')
 print('Updated locks. Review the diff, rebuild a fresh environment, and rerun checks before committing.')
 PY

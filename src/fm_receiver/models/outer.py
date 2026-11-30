@@ -3,24 +3,33 @@
 import torch
 from torch import nn
 
+from ..config import OuterModelConfig
+
 
 class OuterTransformer(nn.Module):
-    def __init__(self, adapter):
+    def __init__(self, adapter, config: OuterModelConfig = OuterModelConfig()):
         super().__init__()
+        self.config = config.validate()
         rg = adapter.resource_grid
         self.layout_id = adapter.layout_id
-        self.embedding = nn.Sequential(nn.Conv2d(5, 64, 3, padding=1), nn.ReLU(),
-                                       nn.Conv2d(64, 128, 3, padding=1), nn.ReLU())
-        self.symbol_position = nn.Parameter(torch.randn(1, rg.num_ofdm_symbols, 1, 128) * .02)
-        self.frequency_position = nn.Parameter(torch.randn(1, 1, rg.fft_size, 128) * .02)
-        self.resource_embedding = nn.Embedding(4, 128)
+        embedding = []
+        in_channels = 5 if config.noise_feature else 4
+        for out_channels in config.embed_channels:
+            embedding.extend((nn.Conv2d(in_channels, out_channels, config.kernel_size,
+                                        padding=config.kernel_size // 2), nn.ReLU()))
+            in_channels = out_channels
+        self.embedding = nn.Sequential(*embedding)
+        self.symbol_position = nn.Parameter(torch.randn(1, rg.num_ofdm_symbols, 1, config.d_model) * .02)
+        self.frequency_position = nn.Parameter(torch.randn(1, 1, rg.fft_size, config.d_model) * .02)
+        self.resource_embedding = nn.Embedding(4, config.d_model)
         self.register_buffer("types", adapter.type_grid[0, 0].long())
         self.register_buffer("data_indices", (adapter.data_re_indices[:, 0] * rg.fft_size +
                                              adapter.data_re_indices[:, 1]).long())
-        layer = nn.TransformerEncoderLayer(128, 8, 512, dropout=0., activation="gelu",
+        layer = nn.TransformerEncoderLayer(config.d_model, config.num_heads, config.ffn_dim,
+                                           dropout=config.dropout, activation="gelu",
                                            batch_first=True, norm_first=True)
-        self.transformer = nn.TransformerEncoder(layer, 2, enable_nested_tensor=False)
-        self.readout = nn.Linear(128, 2)
+        self.transformer = nn.TransformerEncoder(layer, config.num_layers, enable_nested_tensor=False)
+        self.readout = nn.Linear(config.d_model, 2)
 
     def forward(self, observation, h_hat):
         if observation.layout_id != self.layout_id:
@@ -29,11 +38,14 @@ class OuterTransformer(nn.Module):
         scale2 = y.abs().square().mean((-2, -1), keepdim=True).clamp_min(1e-8)
         scale = scale2.sqrt()
         y, h = y / scale, h / scale
-        no = observation.no.reshape(-1, 1, 1)
-        if no.numel() == 1:
-            no = no.expand(len(y), 1, 1)
-        noise = (no / scale2).clamp_min(1e-8).log10().expand_as(y.real)
-        features = torch.stack([y.real, y.imag, h.real, h.imag, noise], dim=1)
+        features = [y.real, y.imag, h.real, h.imag]
+        if self.config.noise_feature:
+            no = observation.no.reshape(-1, 1, 1)
+            if no.numel() == 1:
+                no = no.expand(len(y), 1, 1)
+            noise = (no / scale2).clamp_min(1e-8).log10().expand_as(y.real)
+            features.append(noise)
+        features = torch.stack(features, dim=1)
         x = self.embedding(features).permute(0, 2, 3, 1)
         x = x + self.symbol_position + self.frequency_position + self.resource_embedding(self.types)
         x = self.transformer(x.flatten(1, 2))

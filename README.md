@@ -1,178 +1,98 @@
 # NR PUSCH Receiver Lab
 
-本项目先实现 B0：**NR PUSCH 发射 → 直通／AWGN → LS 与线性插值 → LMMSE 与软解调 → TB 译码**。
-工程分工参考 [NVlabs/neural_rx](https://github.com/NVlabs/neural_rx)；实现采用 PyTorch 和 Sionna 2.2。
-配置依据见 [HANDOFF.md](HANDOFF.md)；原始讨论记录保留在本地。
-实现与实测状态见 [VALIDATION.md](VALIDATION.md)。
-当前 B0 的直通／AWGN 已在项目独立 Conda 环境完成 CPU 和 RTX 3090 GPU 验收，
-两次 GPU 运行的输入哈希及误码计数一致。TDL-A GPU、两个种子的 B1/G-ECCT 训练、
-联合微调及正式同观测评估现已完成；本轮 B1 在有效比较点改善，当前 B2 没有性能增益。
-[正式结果与曲线](reports/2026-11-16/README.md)保留完整计数，
-[接续记录](IMPLEMENTATION_STATUS.md)说明下一轮研究与源码版本约定。
-后台运行与接续见 [EXPERIMENTS.md](docs/EXPERIMENTS.md)，
-实测接入契约见 [X410_INTERFACE.md](docs/X410_INTERFACE.md)。
-同伴拉取、版本选择和首次上传见 [协作说明](docs/COLLABORATION.md)。
-当前 `v0.1.1` 已通过 24 项测试；历史实验对应 `frozen-20261116` 标签。
+小规模、可复现的 NR PUSCH 神经接收机研究平台：在固定链路上比较传统接收机、FM-Receiver 类 Transformer 外接收与 G-ECCT、
+以及官方 NRX 前端，并为仿真到 X410 实测的适配实验准备统一的数据与评估接口。
 
-## 克隆、独立 Conda 环境与运行
+| 接收机 | 链路 |
+| --- | --- |
+| B0 | LS 线性插值 → LMMSE 均衡与 max-log 软解调 → 20 次 BP |
+| B1 | 接收网格与 LS 估计 → 2 层 Transformer 外接收 → 同一 BP |
+| B2 | B1 的外接收 + 分组 G-ECCT，三阶段训练（外接收、译码器、联合） |
+| NRX-matched | 官方 CGNN 前端（TensorFlow 原生实现、独立环境）→ 同一 BP |
 
-当前锁定配置支持 **Linux x86_64、Python 3.11.15、PyTorch 2.11.0+cu128、Sionna 2.2.0**。
-先安装并初始化 Conda（本机管理器版本为 25.11.1）。GPU 运行还需要兼容 CUDA 12.8 的
-NVIDIA 驱动；GPU 硬件和宿主机驱动由运行机器提供。CPU 检查使用同一软件环境。
+研究问题、文献、已有结果与下一步见 [RESEARCH.md](docs/RESEARCH.md)。正式结果：
+[2026-11-16 B0/B1/B2](reports/2026-11-16/README.md) · [2026-11-25 四组对照](reports/nrx-20261125T091237/README.md)。
 
-```bash
-git clone <仓库地址> nr-pusch-receiver-lab
-cd nr-pusch-receiver-lab
-bash scripts/setup_env.sh
-conda activate ./.conda/fm-receiver
-python -m unittest discover -s tests -t . -v
-python scripts/evaluate.py --device cuda:0
-```
+## 仓库结构
 
-已有源码时从 `bash scripts/setup_env.sh` 开始。环境目录是本仓库下的 `.conda/fm-receiver`，
-Python、标准库和运行库均由锁定发行包安装。包缓存可以复用下载文件，运行时不依赖缓存、
-其他项目环境或原作者的解释器。安装后检查 `sys.prefix == sys.base_prefix`、解释器位置、
-库导入、CPU 复数运算和 `pip check`，本机检查记录保存在 `.cache/environment-check.json`。
+参考 [NVlabs/neural_rx](https://github.com/NVlabs/neural_rx)：一个配置文件描述一个实验，脚本只解析配置并调用库。
 
-| 文件 | 用途 |
-|---|---|
-| `environment.yml` | 可读的完整环境入口，含 Python 版本、Conda 来源及对 pip 锁文件和项目安装的引用 |
-| `conda-linux-64.lock` | Conda 基础包的准确构建、官方 URL 和 SHA256，固定 Python 与平台库 |
-| `requirements.lock.txt` | pip 科研依赖及构建工具的准确版本，指定 PyPI 和 PyTorch CUDA 12.8 来源 |
-| `pyproject.toml` | 本项目的软件依赖与安装入口；CUDA 构建选择由对应锁文件固定 |
+- [configs/](configs/) 物理链路、链路检查、实验、测试集、历史权重登记与流水线
+- [src/fm_receiver/](src/fm_receiver/) 链路、模型、接收机、数据集、训练、评估、NRX 原生进程与任务执行器
+- [scripts/](scripts/) 每个任务一个入口
+- [tests/](tests/) 单元与集成测试；[tests/golden/](tests/golden/) 是对历史结果的逐位验收
+- [reports/](reports/) 可随 Git 分发的正式结果与核验记录
+- [environments/](environments/) 主环境（`main/`）与 NRX 独立环境（`nrx/`）的定义与锁文件
+- [docs/](docs/) [研究背景与进展](docs/RESEARCH.md) · [架构与数据契约](docs/ARCHITECTURE.md) ·
+  [定义与运行实验](docs/EXPERIMENTS.md) · [NRX](docs/NRX.md) · [X410 接口](docs/X410_INTERFACE.md)
 
-安装顺序固定为 Conda 基础环境、pip 依赖、项目 editable 安装。安装器使用 Conda 的复制模式，
-不克隆已有环境；已有环境必须带本项目创建标记，否则拒绝复用。环境目录和缓存均位于项目盘。
-可用 `--prefix PATH` 选择另一个全新目录。安装器不改写 Git 中的定义和锁文件。
+版本变化见 [CHANGELOG](CHANGELOG.md)。
 
-需要改依赖时，修改 `environment.yml`／`pyproject.toml` 并在新的临时环境中验证，再显式导出：
+## 环境
+
+支持 Linux x86_64，需先安装 Conda；GPU 机器需提供兼容的 NVIDIA 驱动，CPU 检查可指定 `--device cpu`。
+主环境锁定 Python 3.11.15、PyTorch 2.11.0+cu128、Sionna 2.2.0；NRX 环境锁定 Python 3.10.22、TensorFlow 2.15.1、Sionna 0.18.0。
+两者都按锁文件安装在仓库内的独立 Conda 前缀。
 
 ```bash
-bash scripts/export_env.sh /path/to/validated-conda-prefix
-# 审查两个锁文件的差异，按新锁文件重建环境并测试后提交 Git。
+bash scripts/setup_env.sh          # → .conda/fm-receiver
+bash scripts/setup_nrx_env.sh      # → .conda/nrx-reference（只在运行 NRX 时需要）
 ```
 
-锁文件变化后使用新的 `--prefix` 重建，避免在旧的混合 Conda／pip 环境中继续叠加安装。
-离线安装支持 `--offline --wheelhouse PATH`；需备齐 Conda 缓存及 pip wheel。
-也可用 `--conda-lock FILE` 指向包含相同发行包及 SHA256 的本地镜像清单，本地路径清单留在
-缓存目录中。Git 中的主锁文件保持公开下载 URL，不写入作者路径。
+`setup_env.sh` 支持 `--prefix PATH`（安装到全新目录）、`--offline --wheelhouse PATH` 与 `--conda-lock FILE`；
+依赖变更后用 `scripts/export_env.sh <已验证前缀>` 重新导出锁文件，并在新前缀中重建、测试后再提交。
+主环境定义为 [environments/main/](environments/main/) 下的 `environment.yml`、`conda-linux-64.lock`、
+`requirements.lock.txt`，以及根目录的 [pyproject.toml](pyproject.toml)。
 
-`--device cpu` 执行 CPU 检查，`--device auto` 允许自动选择。默认 `cuda:0` 不可用时直接报错，
-运行记录保存实际设备。此前 `.venv` 仅对应历史验证记录，当前安装流程使用上述独立 Conda 环境。
+## 快速开始
 
-## Git 中保存什么
-
-提交源码、实验配置、测试、文档、上述环境定义和锁文件。`.gitignore` 忽略环境目录、下载缓存、
-结果、权重、原始数据和本地配置；数据忽略规则只针对仓库根目录，不会漏掉 `src/fm_receiver/data/`
-源码。B0 的样本和结果由固定种子重新生成。其他人克隆后运行安装脚本即可重建锁定的软件环境。
-
-## 固定实验配置
-
-唯一配置源为 `config/b0.toml`，采用有类型的 TOML 读取，未知字段与错误类型会被拒绝。
-CLI 覆盖值保存在每次运行的 `requested_config.json`，库回读值保存在
-`resolved_config.json`；评估时不会隐式覆盖为原 NRX 的 132 PRB。
-
-| 项目 | 取值 |
-|---|---|
-| 用户、层、天线 | 1 用户、1 层、1Tx／1Rx |
-| 资源 | 4 PRB、48 子载波、14 OFDM 符号、15 kHz、normal CP |
-| 编码与调制 | NR TB／LDPC、QPSK、MCS 表 1／索引 9 |
-| 目标码率 | 679/1024；实际信息码率另行记录 |
-| DMRS | A、type 1、position 2、length 1、additional position 0、port 0、CDM groups 2 |
-| 接收 | LS＋线性插值、LMMSE、max-log、20 次 BP／boxplus-phi |
-| 精度 | float32／complex64 |
-
-当前生成器回读：**848 信息比特／TB，1248 Mapper 比特／TB，624 数据 RE，DMRS 符号索引 `[2]`**。
-实际信息码率为 848/1248；TB CRC、LDPC 母码及速率匹配参数见运行配置，不将上述长度写死在收发程序中。
-软件网格为 48 点 FFT、4 个 CP 样本、720 ksample/s；这些值仅描述本轮软件对象，硬件参数仍待 X410 接口验证。
-
-AWGN 横轴是**数据符号 Es/N0**。QPSK 数据符号平均能量为 1，复噪声方差为
-`10**(-EsN0_dB/10)`，实部和虚部各占一半。图中零错误点以 `1/N` 作为显示位置，使用三角
-标记注明“观察到零错误”；该位置是显示分辨率，不是误码率估计或置信上界，CSV 保存真实计数。
-
-## 验证与复现
-
-完整 `--scenario all` 默认依次执行：
-
-1. 官方默认 PUSCH Hello World（其默认 MCS 为 14，仅作环境检查）。
-2. 固定首轮配置，在不加噪的网格上累计验证 256 TB；接收机使用 `1e-6` 的数值噪声方差。
-3. 与直接调用默认接收机逐位比较，并验证 Mapper 标签、OFDM 时域往返。
-4. 扫描 `Es/N0=[-4,-2,0,2,4,6,8] dB`；每点至少 256 TB，达到 100 错误块或 4096 TB 停止。
-5. 检查复噪声及实虚部功率，重建固定种子的小批次并比较输入和译码结果。
-6. 用独立种子 43 在 2 dB 导出 64 帧样本，重新读取、重映射并重放接收机。
+以下命令均在仓库根目录运行，`PY=./.conda/fm-receiver/bin/python`。
 
 ```bash
-# 单独检查无噪声直通
-python scripts/evaluate.py --device cpu --scenario passthrough
+# 测试；golden 需要历史权重与数据集（不随 Git 分发），需显式运行
+$PY -m unittest discover -s tests -t . -v
+$PY -m unittest tests.golden.golden_suite -v
 
-# 独立导出样本
-python scripts/export_samples.py --device cuda:0
+# B0 链路检查：Hello World、无噪声直通、AWGN 扫描、OFDM 往返、CPU/GPU 对照、样本导出
+$PY -I scripts/validate_link.py --device cuda:0
 
-# 指定全新的结果目录，重复运行并检查输入哈希和错误计数
-python scripts/evaluate.py --device cpu --output results/cpu_first
-python scripts/evaluate.py --device cpu --output results/cpu_repeat --compare-run results/cpu_first
+# 训练一个实验阶段（配置决定模型、数据分布与优化器）
+$PY -I scripts/train.py --experiment configs/experiments/b1.toml --stage outer --seed 42 --output results/runs/b1/outer_42
+
+# 生成独立测试集，并在同一批观测上比较接收机
+$PY -I scripts/make_dataset.py --testset configs/testsets/nrx_matched_test.toml --output results/datasets/nrx_matched_test
+$PY -I scripts/evaluate.py --dataset results/datasets/nrx_matched_test --output results/runs/eval_42 \
+    --receiver b0=b0 --receiver b1=b1:checkpoint=@round1/train_outer_42 --receiver b2=b2:checkpoint=@round1/joint_42
+$PY -I scripts/report.py --output results/runs/eval_42/report results/runs/eval_42
+
+# 完整流水线（Screen 后台、按 GPU UUID 分配、可恢复）
+bash scripts/run_jobs.sh start --pipeline configs/pipelines/round1.toml
+bash scripts/run_jobs.sh status --pipeline configs/pipelines/round1.toml
 ```
 
-`--compare-run` 要求同一设备、相同生效配置和源文件版本，并逐项比较 AWGN 输入 SHA256、
-比特／块错误计数与 CRC 失败数。跨 CPU／GPU 使用同一批观测检查直通比特、CRC 和信道估计，
-不要求不同设备的随机发生器产生相同噪声。
+各命令的参数、配置字段、流水线格式、多机配置与恢复方式见 [EXPERIMENTS.md](docs/EXPERIMENTS.md)。
 
-支持 `--batch-size`、`--passthrough-tbs`、`--min-tbs`、`--max-tbs` 做小规模调试，
-修改统计规模的运行会标记为非正式配置。输出目录必须是新目录，避免覆盖结果。
-入口通过 editable 安装解析模块与配置位置，不依赖当前工作目录；也可使用安装生成的
-`pusch-evaluate`、`pusch-export` 命令。
+## 随 Git 分发的内容
 
-每次运行保存以下内容：
+源码、配置、环境锁文件、测试、文档和小型报告随 Git 分发。环境、缓存、运行结果（`results/`）、权重、原始数据与
+本地 worker 配置（`configs/workers.local.toml`）不进入 Git；生成数据的根目录默认是 checkout 的上级目录，可用
+`FM_RECEIVER_DATA_ROOT` 改变。
 
-- `manifest.json`：命令、覆盖参数、执行设备、依赖检查、验收状态及错误原因。
-- `config.toml`、`requested_config.json`、`resolved_config.json`：原始、生效及库生成配置。
-- `environment.json`、`requirements.freeze.txt`、`source_hashes.json`：依赖与源码版本追溯。
-- `environment/`：本次运行的 Conda 定义、双锁文件及项目依赖定义，均纳入来源哈希。
-- `metrics.csv`／`metrics.json`：信噪比、实际噪声方差、比特错误／总比特、块错误／总块、CRC 失败数、BER／BLER。
-- `ber_bler.png`、`checks.json`、`run.log`：曲线、正确性检查及运行日志。
-- `samples/`：NPZ 样本、JSON 字段说明和保存后重放检查。
+历史 B1/B2/G-ECCT 权重与 11-25 的 NRX 预测登记在 [configs/artifacts/](configs/artifacts/)，命令中以 `@round1/...`、
+`@nrx_matched/...` 引用，加载前核对 SHA256。复算历史结果或运行 golden 套件需另行取得这些文件并放到登记的路径。
+新实验使用新的配置文件和输出目录；[reports/](reports/) 中的原始计数不因后续版本改写。
 
-命令执行成功时 `status=completed`；完整默认配置、实际 CUDA 运行、全部检查及依赖检查通过时，
-才会置 `milestone_accepted=true`。CPU 运行始终保留 GPU 待验收状态。失败以非零退出码返回，
-已产生的计数和错误日志保留。
+## 链路约定
 
-## 数据与后续扩展
+固定配置为 1 用户、1 层、1T1R，4 PRB（48 子载波）、14 OFDM 符号、15 kHz，QPSK、MCS 表 1 索引 9；
+每 TB 848 信息比特、1248 Mapper 比特、624 数据 RE，DMRS 位于符号 2。软件信道为直通、AWGN 与归一化 TDL-A。
+AWGN 横轴为数据符号 Es/N0，复噪声方差 `10**(-EsN0_dB/10)`。LLR 为 `log(P(1)/P(0))`，正值倾向于 1。
+图中零错误点以 1/N 处的倒三角表示观察到零错误，不是误码率估计；CSV 保留原始计数与 Wilson 95% 区间。
+完整参数见 [ARCHITECTURE.md](docs/ARCHITECTURE.md#3-数据流)。
 
-| 分层 | 职责与后续接入点 |
-|---|---|
-| `config` / `builders` | 配置读取与运行组件创建分开；由配置选择通信与算法组件 |
-| `e2e_model` / `channels` | 生成载荷、发射与软件信道；可只生成观测，交给多个接收机 |
-| `sionna_adapter` | 集中所有 Sionna 内部属性访问和 Mapper 输入采集，升级版本时在此核对 |
-| `receivers` | B0 封装和 B1/B2 神经接收适配器，共用观测与输出契约 |
-| `decoders` / `models` | 共用 TB 译码器、外接收 Transformer、G-ECCT；NR 编码布局集中在适配层 |
-| `data` / `hardware` | 观测与标签分离、样本重放、X410 IQ 文件与离线前端 |
-| `training` / `orchestration` | 训练、验证与检查点；独立的多机/Screen 调度 |
-| `evaluation` | 统一计数、停止条件、对照、结果及绘图 |
+## 参考
 
-接收机只接收 `ObservationBatch(frame_ids, y, no, layout_id)`，返回
-`ReceiverResult(tb_hat, tb_crc, llr, h_hat, err_var)`。发送真值在独立 `TxLabels` 中。
-推理模块不接收 TB 真值、Mapper 标签或仿真真实信道。
-
-导出的 `mapper_bits` 来自发射链路 Mapper 的真实输入，包含速率匹配、交织和扰码。
-数据 RE 按零起始的“OFDM 符号优先、子载波次之”排列，每个 RE 对应两位 QPSK 标签。
-`data_re_indices`、`data_mask`、`resource_type_grid` 和 `pilot_grid` 明确区分数据、导频与保留位置；
-`pilot_grid` 包含实际导频值及保留位置上的零。
-
-LLR 采用 `log(P(1)/P(0))`，正值倾向于 1。样本中的 LLR 是进入 TBDecoder 之前、与 Mapper
-比特排列对齐的软信息。后续 G-ECCT 所需的解扰、解交织、速率恢复与校验矩阵列对应关系，
-已在译码适配层验证，并由 oracle、校验子和门限记录追溯。
-
-B1 增加 Transformer 模型和接收适配器，复用 B0 的 TB 译码组件；B2 再接入 G-ECCT。
-接收机之间比较同一批观测，复用统一统计程序。X410 前处理最终也输出相同观测接口；噪声方差
-应来自实测估计。训练循环位于独立 `training` 模块，不向评估脚本或通信组件堆入训练逻辑。
-本轮 64 帧仅供标签与小样本过拟合检查；正式训练、验证、测试按不同载荷、种子或采集批次分开。
-
-## 参考依据
-
-- [Sionna PUSCH 官方教程](https://nvlabs.github.io/sionna/phy/tutorials/notebooks/5G_NR_PUSCH.html)
-- [PUSCHReceiver](https://nvlabs.github.io/sionna/phy/api/nr/sionna.phy.nr.PUSCHReceiver.html)
-- [TBDecoder](https://nvlabs.github.io/sionna/phy/api/nr/sionna.phy.nr.TBDecoder.html)
-- [Sionna Demapper 的 LLR 定义](https://nvlabs.github.io/sionna/phy/api/mapping/Demapper.html)
-- [Conda 环境创建与复现](https://docs.conda.io/projects/conda/en/latest/user-guide/tasks/manage-environments.html)
-
-本项目参考 NRX 的职责划分，通信算子调用已安装 Sionna；原 NRX 仓库作为独立参考工程保留。
+- [Sionna PUSCH 教程](https://nvlabs.github.io/sionna/phy/tutorials/notebooks/5G_NR_PUSCH.html) ·
+  [PUSCHReceiver](https://nvlabs.github.io/sionna/phy/api/nr/sionna.phy.nr.PUSCHReceiver.html) ·
+  [TBDecoder](https://nvlabs.github.io/sionna/phy/api/nr/sionna.phy.nr.TBDecoder.html)
+- NRX 前端直接加载 [NVlabs/neural_rx](https://github.com/NVlabs/neural_rx) 固定提交的源码，第三方源码与其许可证保持独立。

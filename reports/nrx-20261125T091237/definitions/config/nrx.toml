@@ -1,0 +1,46 @@
+[source]
+repository = "https://github.com/NVlabs/neural_rx.git"
+commit = "b22b9ceccb7a7eb953314ae9ada5e847f6028324"
+
+[legacy]
+tag = "frozen-20261116"
+run = "results/pipelines/20261116T134137"
+
+[model]
+name = "NRX-matched"
+iterations = 2
+state_dim = 56
+init_units = [128, 128]
+aggregate_units = [[64], [64]]
+state_units = [[128, 128], [128, 128]]
+readout_units = [128]
+initial_channel_estimate = "ls-nearest"
+convolution = "sepconv"
+multiloss = true
+channel_auxiliary_loss = false
+
+[training]
+seeds = [42, 43]
+steps = 20000
+overfit_steps = 4000
+batch_size = 16
+microbatch = 4
+eval_interval = 250
+overfit_eval_interval = 50
+validation_frames = 4096
+patience = 8
+learning_rate = 0.001
+weight_decay = 0.0001
+gradient_clip = 1.0
+
+[data]
+shard_frames = 1024
+test_seed = 91000000
+test_frames_per_point = 4096
+snr_db = [-4, -2, 0, 2, 4, 6, 8, 10, 12]
+channels = ["awgn", "tdl-a"]
+snr_definition = "data-symbol Es/N0"
+
+[budget]
+max_hours = 24.0
+job_max_hours = 8.0

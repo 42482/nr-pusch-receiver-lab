@@ -1,5 +1,29 @@
 # 版本记录
 
+## v0.3.0
+
+参照 NVlabs/neural_rx 重构为配置驱动的实验；数值行为不变，golden 套件逐位复现了 2026-11-16 与 2026-11-25 的结果。
+v0.2.0 没有单独发布，其改动与 v0.3.0 合并为同一个提交发布。
+
+- 配置：`configs/` 下按链路、链路检查、实验、测试集、产物登记与流水线分文件；一个实验文件给出接收机类型、模型超参、
+  训练阶段与数据分布。核心校验只保留能力限制，首轮冻结参数改为 `round1` profile。
+- 来源：权重按格式、资源与编码布局、模型配置和 `state_dict` 兼容性加载，源码版本只作记录；检查点格式 2 记录模型配置；
+  续训遇源码变化默认拒绝；训练初始化与评估加载的权重和记录的 SHA256 取自同一份字节。冻结源码引导（`nrx_legacy.py`、`frozen-20261116` 运行时依赖）删除。
+- 接收机与训练：推理与训练共用 `NeuralReceiverNetwork` 前向；接收机注册表；训练拆为确定性数据流、阶段定义与通用训练器。
+- 数据与评估：无框架分片协议、测试集与训练数据生成、单一配对评估（固定/自适应停止，两种历史输入摘要）、通用报表、BP 预言机检查。
+  原 `compare.py`、`evaluation/runner.py` 由 `evaluate.py`、`validate_link.py` 取代。
+- NRX：保持原生 TensorFlow 实现与独立环境；`nrx_matched.toml` 实验配置、format 2 原生描述、包内导入、形状来自布局。
+- 编排：`configs/pipelines/` 声明式任务图与 `jobs/` 执行器取代 `orchestration/` 与旧 NRX 控制器，入口 `scripts/run_jobs.sh`。
+- 恢复：训练检查点与 NRX `resume.json` 记录提交步的验证结果，已提交的早停与过拟合门限在续训时直接生效；
+  训练 manifest 原子写入；PyTorch 第 0 步检查点前与 NRX 首个检查点前中断均可原地 `--resume`；NRX 原生训练与 PyTorch 训练一样持有目录写锁。
+- 文档：README、ARCHITECTURE、EXPERIMENTS、NRX 重写；研究背景与进展精简为 `docs/RESEARCH.md`；v0.2 的过程记录（交接、实施、验证日志、协作说明）与重构计划不再随仓库分发；报告中的主机名、GPU UUID 与本地路径改为中性标签。
+- 环境：主环境定义与锁文件移至 `environments/main/`（内容不变，锁文件 SHA256 不变），与 `environments/nrx/` 并列；历史 `.venv` 删除。
+
+## v0.2.0
+
+- 原生 NRX-matched 第四组接收机：独立 TF 2.15 / Sionna 0.18 环境、固定上游 CGNN、文件桥接与公共 BP 回放。
+- 2026-11-25 四组同观测评估，144 行计数、BER/BLER 与 Wilson 区间；项目研究交接文档。
+
 ## v0.1.1
 
 - 比较任务的重启身份校验统一使用 JSON 表示，避免相同参数因 tuple/list 差异被拒绝。

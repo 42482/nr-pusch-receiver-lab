@@ -3,14 +3,15 @@
 import torch
 from .builders import build_pusch
 from .channels import SoftwareChannel
+from .config import LinkConfig
 from .data.schema import ObservationBatch, SimulatedBatch, TxLabels
 
 
 class E2EModel:
-    def __init__(self, config, device: str, seed: int):
+    def __init__(self, config: LinkConfig, device: str, seed: int):
         self.config, self.device = config, device
         self.components = build_pusch(config, device)
-        self.channel = SoftwareChannel(device, self.components.adapter.resource_grid, config.channel)
+        self.channel = SoftwareChannel(device, self.components.adapter.resource_grid, config.tdl)
         # Payload generation is independent of channel randomness and device.
         self.payload_rng = torch.Generator(device="cpu").manual_seed(seed)
         self.next_frame_id = 0
@@ -26,7 +27,7 @@ class E2EModel:
                                  device=self.device, dtype=torch.float32)
         x, mapper_bits = adapter.transmit(bits)
         y, no, noise = self.channel(x, scenario, snr_db,
-                                     self.config.evaluation.receiver_noise_floor)
+                                     self.config.link_check.receiver_noise_floor)
         frame_ids = torch.arange(self.next_frame_id, self.next_frame_id + batch_size)
         self.next_frame_id += batch_size
         observation = ObservationBatch(frame_ids, y, no, adapter.layout_id)

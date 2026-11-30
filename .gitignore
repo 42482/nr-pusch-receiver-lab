@@ -18,5 +18,5 @@ __pycache__/
 /weights/
 /data/
 /datasets/
-/config/workers.local.toml
+/configs/workers.local.toml
 /CONVERSATION.md

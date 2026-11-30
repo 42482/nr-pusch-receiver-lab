@@ -1,0 +1,43 @@
+profile = "round1"
+
+[system]
+num_tx = 1
+num_layers = 1
+num_tx_ant = 1
+num_rx_ant = 1
+n_size_bwp = 4
+num_ofdm_symbols = 14
+subcarrier_spacing_khz = 15
+cyclic_prefix = "normal"
+precoding = "non-codebook"
+mcs_table = 1
+mcs_index = 9
+n_cell_id = 1
+n_rnti = 1
+slot_number = 0
+frame_number = 0
+
+[dmrs]
+mapping_type = "A"
+config_type = 1
+type_a_position = 2
+length = 1
+additional_position = 0
+port = 0
+num_cdm_groups_without_data = 2
+n_scid = 0
+
+[baseline]
+interpolation = "lin"
+equalizer = "lmmse"
+demapping = "maxlog"
+num_bp_iter = 20
+cn_update = "boxplus-phi"
+precision = "single"
+
+[tdl]
+delay_spread_s = 1e-7
+carrier_frequency_hz = 3.5e9
+speed_mps = 3.0
+normalize = true
+spec_version = "19.2"

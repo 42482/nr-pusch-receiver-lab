@@ -1,0 +1,21 @@
+system = "../system/pusch_4prb_mcs9.toml"
+
+[link_check]
+channel = "tdl-a"
+batch_size = 16
+passthrough_tbs = 256
+receiver_noise_floor = 1e-6
+snr_db = [-4.0, -2.0, 0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0]
+min_tbs = 256
+max_tbs = 4096
+target_block_errors = 100
+
+[samples]
+num_frames = 64
+snr_db = 2.0
+seed = 43
+
+[runtime]
+device = "cuda:0"
+seed = 42
+cpu_threads = 4

@@ -1,0 +1,63 @@
+{
+  "controller": {
+    "host": "controller",
+    "screen": "nrx-20261125T091237"
+  },
+  "workers": {
+    "42": {
+      "train": "controller",
+      "inference": "controller",
+      "comparison": "controller",
+      "gpu_uuid": "controller-gpu0"
+    },
+    "43": {
+      "train": "worker",
+      "inference": "worker",
+      "comparison": "worker",
+      "gpu_uuid": "worker-gpu1"
+    }
+  },
+  "test_generation": {
+    "host": "worker",
+    "physical_gpu_index": 2,
+    "gpu_uuid": "worker-gpu2"
+  },
+  "remote_stage_specs": {
+    "remote43": {
+      "worker": "worker",
+      "remote_gpu_uuid": "worker-gpu1",
+      "remote_spec_sha256": "885dbc11727694e64337c06f81c0eeacbe7f9ca345c01a8f8afe314d4d7f4c2c",
+      "proxy_sha256": "823ea498dc89ad367e55308a65e7fbf7a2f58b0dc6e4d464a253d07a994b9fec",
+      "local_proxy_worker_pid": 3426145,
+      "frozen_implementation_preserved": true,
+      "submitted_epoch": 1795599052.1750119,
+      "cuda_tools": "<worker-root>/.conda/nrx-reference/lib/python3.10/site-packages/nvidia/cuda_nvcc"
+    },
+    "remote_eval": {
+      "worker": "worker",
+      "gpu_uuid": "worker-gpu1",
+      "spec_sha256": "f2ba463bcb3e185b297890818f1837d42a13a8f67f7281d6ee9f625975cb9885",
+      "proxy_sha256": "17a38736cb4f4251c90b0ba62bd2eac4902fbe821fb06646c176b1d24e739eca",
+      "local_workers": {
+        "predict_43": 3457122,
+        "compare_43": 3457123
+      }
+    }
+  },
+  "cuda_compiler_tools": {
+    "controller": "system ptxas 12.0.76",
+    "worker": "NRX environment wheel ptxas 12.2.140"
+  },
+  "remote_evaluation_final_status": {
+    "status": "completed",
+    "host": "worker",
+    "gpu_uuid": "worker-gpu1",
+    "name": "nrx_evaluate_43",
+    "started_epoch": 1795600836.7917924,
+    "worker_pid": 3924118,
+    "pid": 3924187,
+    "heartbeat_epoch": 1795601230.9171624,
+    "exit_code": 0,
+    "finished_epoch": 1795601232.9178877
+  }
+}
