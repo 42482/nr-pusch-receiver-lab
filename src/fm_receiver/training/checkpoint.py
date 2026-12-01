@@ -90,9 +90,16 @@ def resume_signature_matches(checkpoint, signature):
     # These limits could change on resume before stage configuration was recorded.
     adjustable = {"steps", "microbatch", "patience", "max_hours"}
 
+    # Fields added later with defaults that keep earlier behaviour; absent means the default.
+    defaults = {"chest_loss_weight": 0.0}
+
     def identity(value):
-        return {**value, "stage_config": {key: setting for key, setting in value["stage_config"].items()
-                                         if key not in adjustable}}
+        stage = {**defaults, **value["stage_config"]}
+        value = {**value, "stage_config": {key: setting for key, setting in stage.items() if key not in adjustable}}
+        model = value.get("model_config")
+        if isinstance(model, dict) and isinstance(model.get("outer"), dict):
+            value["model_config"] = {**model, "outer": {"chest_readout": False, **model["outer"]}}
+        return value
 
     return identity(recorded) == identity(signature)
 

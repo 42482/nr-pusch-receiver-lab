@@ -91,6 +91,17 @@ class ChestReadoutTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             TrainOptions.from_experiment(experiment, "outer", 42, chest_loss_weight=-1.0)
 
+    def test_resume_signature_accepts_records_from_before_the_new_fields(self):
+        from fm_receiver.training.checkpoint import resume_signature_matches
+        new = {"label": "b1", "stage": "outer", "model_config": {"outer": {"d_model": 128, "chest_readout": False},
+                                                                  "inner": None},
+               "stage_config": {"steps": 20000, "learning_rate": 1e-3, "chest_loss_weight": 0.0}}
+        old = {**new, "model_config": {"outer": {"d_model": 128}, "inner": None},
+               "stage_config": {"steps": 20000, "learning_rate": 1e-3}}
+        self.assertTrue(resume_signature_matches({"format_version": 2, "signature": old}, new))
+        changed = {**new, "stage_config": {**new["stage_config"], "chest_loss_weight": 0.5}}
+        self.assertFalse(resume_signature_matches({"format_version": 2, "signature": old}, changed))
+
     def test_short_training_run_with_the_auxiliary_loss(self):
         experiment, _ = load_experiment(ROOT / "configs/experiments/b1.toml")
         experiment = replace(experiment, model=replace(experiment.model,
@@ -105,6 +116,8 @@ class ChestReadoutTests(unittest.TestCase):
             optimizer_step(data, networks, optimizer, options, step, options.microbatch)
         metrics = validate(data, networks, options)
         self.assertIn("chest_mse", metrics)
+        self.assertIn("chest_weighted_over_bce", metrics)
+        self.assertTrue({"chest_mse_awgn", "chest_mse_tdl_a"} & metrics.keys())
         self.assertAlmostEqual(metrics["loss"], metrics["mapper_bce"], places=6)
         self.assertTrue(torch.isfinite(torch.tensor(metrics["chest_mse"])))
 

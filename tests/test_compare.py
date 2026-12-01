@@ -63,7 +63,10 @@ class CompareTests(unittest.TestCase):
             plan = root / "PLAN.md"
             plan.write_text("Synthetic test plan\n")
             run.mkdir()
-            shards.write_json(run / "state.json", {"smoke": True})
+            jobs = ["devset", "confirmset", *(f"train_{a}_{s}" for s in b1.SEEDS for a in b1.ARMS),
+                    *(f"eval_{s}" for s in b1.SEEDS)]
+            state = {"smoke": True, "jobs": {job: {"status": "completed"} for job in jobs}}
+            shards.write_json(run / "state.json", state)
             for seed in b1.SEEDS:
                 for arm in b1.ARMS:
                     last = b1.checkpoint_path(run, seed, f"{arm}_last")
@@ -133,8 +136,22 @@ class CompareTests(unittest.TestCase):
 
                 with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()) as stderr:
                     cli("dev", output)
-                self.assertIn("rejects a smoke run", stderr.getvalue())
+                self.assertIn("Analysis mode must match the run", stderr.getvalue())
                 self.assertFalse(output.exists())
+                # ...and a formal run is never analysed in smoke mode (that would bypass the one-time confirmation).
+                shards.write_json(run / "state.json", {**state, "smoke": False})
+                with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()) as stderr:
+                    cli("dev", root / "smoke-on-formal", "--smoke")
+                self.assertIn("Analysis mode must match the run", stderr.getvalue())
+                shards.write_json(run / "state.json", state)
+                # A job the controller marked failed is not accepted from its files on disk.
+                shards.write_json(run / "state.json",
+                                  {**state, "jobs": {**state["jobs"], "eval_43": {"status": "source_changed"}}})
+                cli("dev", root / "controller-failed", "--smoke")
+                rejected_by_state = shards.read_json(root / "controller-failed/selection.json")
+                self.assertEqual(rejected_by_state["status"], "diagnostic_main_acceptance_failed")
+                self.assertIn("Controller did not complete: eval_43='source_changed'", rejected_by_state["issues"][0])
+                shards.write_json(run / "state.json", state)
 
                 cli("dev", output, "--smoke")
                 selection_path = output / "selection.json"
@@ -190,7 +207,7 @@ class CompareTests(unittest.TestCase):
                 selection = shards.read_json(failed / "selection.json")
                 self.assertIsNone(selection["locked_arm"])
                 self.assertEqual(selection["status"], "diagnostic_main_acceptance_failed")
-                self.assertIn("observation_sha256 differs between seeds", selection["issues"][0])
+                self.assertIn("does not match the dataset shards", selection["issues"][0])
                 with patch.object(b1, "check_dataset", side_effect=AssertionError("opened confirmation data")):
                     cli("confirm", root / "withheld", "--selection", failed / "selection.json", "--smoke")
                 decision = shards.read_json(root / "withheld/decision.json")

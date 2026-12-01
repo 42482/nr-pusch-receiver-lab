@@ -82,6 +82,7 @@ def validate(data, networks, options):
     networks.eval()
     counts = ErrorCounts()
     total_loss = total_bce = errors = bits = total_chest = 0
+    chest_by_channel, frames_by_channel = {"awgn": 0., "tdl_a": 0.}, {"awgn": 0, "tdl_a": 0}
     total = options.overfit_config.frames if options.overfit else options.validation_frames
     for offset in range(0, total, options.microbatch):
         size = min(options.microbatch, total - offset)
@@ -92,10 +93,19 @@ def validate(data, networks, options):
         total_bce += float(bce) * size
         if networks.chest_loss_weight > 0:
             total_chest += networks.last_chest_mse * size
+            # Each validation microbatch comes from one channel group; AWGN batches carry no h_true.
+            channel = "awgn" if batch.h_true is None else "tdl_a"
+            chest_by_channel[channel] += networks.last_chest_mse * size
+            frames_by_channel[channel] += size
         errors += error
         bits += batch.labels.mapper_bits.numel()
     networks.train()
-    extra = {"chest_mse": total_chest / total} if networks.chest_loss_weight > 0 else {}
+    extra = {}
+    if networks.chest_loss_weight > 0:
+        extra = {"chest_mse": total_chest / total,
+                 "chest_weighted_over_bce": networks.chest_loss_weight * total_chest / max(total_bce, 1e-30),
+                 **{f"chest_mse_{c}": chest_by_channel[c] / frames_by_channel[c]
+                    for c in chest_by_channel if frames_by_channel[c]}}
     return {"loss": total_loss / total, "mapper_bce": total_bce / total,
             "mapper_ber": errors / bits, **extra, **counts.to_dict()}
 

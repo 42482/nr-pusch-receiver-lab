@@ -48,6 +48,27 @@ class Dataset:
     sha256: str
     tb_size: int
     points: dict
+    observation_hashes: dict
+
+
+def shard_observation_hashes(directory, manifest):
+    """Per-point observation_sha256 computed from the dataset shards with the evaluator's 16-frame batching."""
+    from fm_receiver.evaluation import paired
+
+    grouped = defaultdict(list)
+    for entry in manifest["shards"]:
+        grouped[entry["channel"], entry["snr_db"]].append(entry)
+    hashes = {}
+    for (channel, snr), entries in grouped.items():
+        digest = hashlib.sha256()
+        for parts in paired._point_batches(directory, entries, manifest, {}, None, set(), None):
+            arrays = [part[1] for part in parts]
+            values = arrays[0] if len(arrays) == 1 else [np.concatenate(v) for v in zip(*arrays)]
+            for array in values:
+                digest.update(array.tobytes())
+            digest.update(manifest["layout_id"].encode("utf-8"))
+        hashes[point_key({"channel": channel, "snr_db": snr})] = digest.hexdigest()
+    return hashes
 
 
 @dataclass(frozen=True)
@@ -77,8 +98,18 @@ def check_run(run, smoke):
     state = read_object(run / "state.json")
     if type(state.get("smoke")) is not bool:
         raise ValueError("Run state must declare a boolean smoke field")
-    if state["smoke"] and not smoke:
-        raise ValueError("Formal analysis rejects a smoke run")
+    if state["smoke"] != smoke:
+        raise ValueError("Analysis mode must match the run: --smoke only for smoke runs, formal only for formal runs")
+    return state
+
+
+def check_job_states(run, jobs):
+    """The controller's verdict counts too: a job it marked failed is never accepted from disk alone."""
+    state = read_object(run / "state.json")
+    bad = [f"{job}={state['jobs'].get(job, {}).get('status')!r}" for job in jobs
+           if state["jobs"].get(job, {}).get("status") != "completed"]
+    if bad:
+        raise ValueError("Controller did not complete: " + ", ".join(bad))
 
 
 def point_key(entry):
@@ -132,7 +163,8 @@ def check_dataset(directory, job, smoke):
     all_ids = np.concatenate(list(points.values()))
     if len(np.unique(all_ids)) != len(all_ids):
         raise ValueError(f"{job} repeats frame IDs across points")
-    return Dataset(directory, digest, manifest["layout"]["tb_size"], points)
+    return Dataset(directory, digest, manifest["layout"]["tb_size"], points,
+                   shard_observation_hashes(directory, manifest))
 
 
 def check_training(run, smoke):
@@ -208,6 +240,8 @@ def check_evaluation(directory, dataset, names, checkpoints, frozen_sources=None
         digests = {row["observation_sha256"] for row in point_rows}
         if len(digests) != 1 or not re.fullmatch(r"[0-9a-f]{64}", next(iter(digests))):
             raise ValueError(f"Evaluation observation_sha256 differs within {point}: {directory}")
+        if next(iter(digests)) != dataset.observation_hashes[point]:
+            raise ValueError(f"Evaluation observation_sha256 does not match the dataset shards at {point}: {directory}")
         arrays = read_per_frame(directory, entries[point], point_rows, dataset.tb_size)
         if not np.array_equal(np.sort(arrays["frame_ids"]), expected_ids):
             raise ValueError(f"Evaluation frame IDs differ from dataset at {point}: {directory}")
@@ -371,7 +405,7 @@ def validation_ls_mse(run, seed, arm, manifest, cache):
         seed_all(seed, device, experiment.link.runtime.cpu_threads)
         model = E2EModel(experiment.link, device, seed)
         data = TrainingData(model, options)
-        total = 0.
+        total, by_channel, frames = 0., {"awgn": 0., "tdl-a": 0.}, {"awgn": 0, "tdl-a": 0}
         with torch.inference_mode():
             for offset in range(0, options.validation_frames, options.batch_size):
                 size = min(options.batch_size, options.validation_frames - offset)
@@ -381,8 +415,13 @@ def validation_ls_mse(run, seed, arm, manifest, cache):
                 h_ls = h_ls[:, 0, 0, 0, 0]
                 h_true = 1. if batch.h_true is None else batch.h_true[:, 0, 0, 0, 0]
                 power = observation.y[:, 0, 0].abs().square().mean((-2, -1), keepdim=True).clamp_min(1e-8)
-                total += ((h_ls - h_true).abs().square() / power).mean().item() * size
-        cache[key] = total / options.validation_frames
+                value = ((h_ls - h_true).abs().square() / power).mean().item() * size
+                channel = "awgn" if batch.h_true is None else "tdl-a"
+                total += value
+                by_channel[channel] += value
+                frames[channel] += size
+        cache[key] = dict(all=total / options.validation_frames,
+                          **{c: by_channel[c] / frames[c] if frames[c] else None for c in by_channel})
     return cache[key]
 
 
@@ -404,8 +443,10 @@ def readout_diagnostics(run, manifests):
             chest, bce = last["chest_mse"], last["mapper_bce"]
             if last["step"] != manifest["step"] or not np.isfinite([chest, bce]).all() or chest < 0 or bce <= 0:
                 raise ValueError("Invalid final validation chest_mse or mapper_bce")
-            row.update(step=last["step"], chest_mse=chest, mapper_bce=bce, weighted_mse_over_bce=gamma * chest / bce)
-            row["ls_mse"] = validation_ls_mse(run, seed, arm, manifest, cache)
+            row.update(step=last["step"], chest_mse=chest, mapper_bce=bce, weighted_mse_over_bce=gamma * chest / bce,
+                       chest_mse_awgn=last.get("chest_mse_awgn"), chest_mse_tdl_a=last.get("chest_mse_tdl_a"))
+            ls = validation_ls_mse(run, seed, arm, manifest, cache)
+            row.update(ls_mse=ls["all"], ls_mse_awgn=ls["awgn"], ls_mse_tdl_a=ls["tdl-a"])
         except INPUT_ERRORS as exc:
             row["diagnostic_error"] = str(exc)
     return results
@@ -481,6 +522,11 @@ def dev(run, output, plan, smoke):
     selection = selection_base(run, plan, smoke)
     selection.update(dataset_sha256=None, locked_arm=None)
     hashes, manifests, issues = check_training(run, smoke)
+    try:
+        check_job_states(run, ["devset", *(f"train_{arm}_{seed}" for seed in SEEDS for arm in ARMS),
+                               *(f"eval_{seed}" for seed in SEEDS)])
+    except INPUT_ERRORS as exc:
+        issues.append(str(exc))
     if not issues:
         try:
             dataset = check_dataset(job_output(run, "devset"), "devset", smoke)
@@ -530,6 +576,7 @@ def confirm(run, output, selection_path, plan, device, smoke):
             from fm_receiver.evaluation.paired import ReceiverSpec, evaluate
 
             check_confirmation_checkpoints(run, selection["checkpoint_sha256"])
+            check_job_states(run, ["confirmset"])
             if not smoke:
                 claim_confirmation(run, output, record["selection_sha256"])
             dataset = check_dataset(job_output(run, "confirmset"), "confirmset", smoke)
