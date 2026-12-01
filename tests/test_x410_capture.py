@@ -451,5 +451,135 @@ class X410FakeDeviceTests(unittest.TestCase):
                            "--tx-gain", "0", "--rx-gain", "0", "--attenuation-db", "20", "--output", "unused"])
 
 
+class X410DatasetTests(unittest.TestCase):
+    """A dataset is several ordinary bundles with global frame ids, captured part by part and merged on decode."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(dir=ROOT.parent)
+        cls.dataset = Path(cls.tmp.name) / "dataset"
+        subprocess.run([sys.executable, str(ROOT / "scripts/x410_capture.py"), "generate", "--output", str(cls.dataset),
+                        "--frames", "6", "--frames-per-burst", "3"], check=True, capture_output=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def capture(self, name, *extra, gains="0", **fake):
+        original = x410_uhd._uhd
+        x410_uhd._uhd = lambda: fake_uhd(**fake)
+        try:
+            return x410_uhd.main(["capture", "--bundle", str(self.dataset), "--device", "type=fake", "--freq", "2.4e9",
+                                  "--tx-gain", gains, "--rx-gain", "10", "--attenuation-db", "40", "--output",
+                                  str(Path(self.tmp.name) / name), "--lead-s", "0.01", "--tail-s", "0.01", *extra])
+        finally:
+            x410_uhd._uhd = original
+
+    def decode(self, capture, name, expect=0):
+        out = Path(self.tmp.name) / name
+        run = subprocess.run([sys.executable, str(ROOT / "scripts/x410_capture.py"), "decode", "--bundle",
+                              str(self.dataset), "--capture", str(capture), "--output", str(out)],
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, expect, run.stderr[-2000:])
+        return out
+
+    def test_parts_carry_global_frame_ids_and_distinct_labels(self):
+        manifest = x410_uhd.load_dataset(self.dataset)["manifest"]
+        self.assertEqual((manifest["num_frames"], manifest["num_parts"]), (6, 2))
+        self.assertEqual([p["dir"] for p in manifest["parts"]], ["part_000", "part_001"])
+        with np.load(self.dataset / "labels.npz") as labels:
+            tb = labels["tb_bits"]
+            self.assertEqual(tb.shape, (6, 848))
+            self.assertEqual(labels["part"].tolist(), [0, 0, 0, 1, 1, 1])
+        self.assertEqual(len({row.tobytes() for row in tb}), 6)
+        for index, part in enumerate(manifest["parts"]):
+            bundle = x410_uhd.load_bundle(self.dataset / part["dir"])
+            self.assertEqual(bundle["meta"]["dataset_part"]["first_frame"], 3 * index)
+            with np.load(self.dataset / part["dir"] / "labels.npz") as labels:
+                self.assertEqual(labels["frame_ids"].tolist(), list(range(3 * index, 3 * index + 3)))
+                np.testing.assert_array_equal(labels["tb_bits"], tb[3 * index:3 * index + 3])
+
+    def test_tampered_dataset_is_rejected(self):
+        import shutil
+        broken = Path(self.tmp.name) / "broken_dataset"
+        shutil.copytree(self.dataset, broken)
+        shutil.copy2(broken / "part_000" / "waveform.json", broken / "part_001" / "waveform.json")
+        with self.assertRaises(SystemExit):
+            x410_uhd.load_dataset(broken)
+
+    def test_stopped_capture_resumes_and_decodes_into_one_set(self):
+        underflow = (fake_uhd().types.TXMetadataEventCode.underflow,)
+        self.assertEqual(self.capture("cap", tx_events=underflow), 2)
+        cap = Path(self.tmp.name) / "cap"
+        self.assertTrue((cap / "part_000" / "capture.json").exists())
+        self.assertFalse((cap / "part_001").exists())  # stopped after the first unclean part
+        with self.assertRaises(SystemExit):  # an existing capture is never overwritten silently
+            self.capture("cap")
+        with self.assertRaises(SystemExit):  # resuming with other settings would mix two link conditions
+            self.capture("cap", "--resume", gains="5")
+        self.assertEqual(self.capture("cap", "--resume"), 0)
+        self.assertTrue((cap / "part_000.failed1" / "capture.json").exists())
+        for part in ("part_000", "part_001"):
+            record = dsp.load_json(cap / part / "capture.json")
+            self.assertEqual(record["quick_check"]["status"], "ok")
+        self.assertEqual(self.capture("cap", "--resume"), 0)  # nothing left to do
+        decoded = self.decode(cap, "cap_dec")
+        with np.load(decoded / "observations.npz") as obs:
+            self.assertEqual(obs["y"].shape, (6, 14, 48))
+            self.assertEqual(obs["frame_ids"].tolist(), list(range(6)))
+            self.assertTrue(obs["usable"].all())
+        summary = dsp.load_json(decoded / "summary.json")
+        self.assertEqual((summary["parts_ok"], summary["usable_frames"]), (2, 6))
+        self.assertEqual(summary["receivers"]["b0"]["frames"], 6)
+        self.assertEqual(summary["receivers"]["b0"]["block_errors"], 0)
+
+    def test_unclean_part_is_left_out_of_the_merged_set(self):
+        underflow = (fake_uhd().types.TXMetadataEventCode.underflow,)
+        self.assertEqual(self.capture("cap_unclean", tx_events=underflow), 2)  # part_000 not clean, run stopped
+        decoded = self.decode(Path(self.tmp.name) / "cap_unclean", "cap_unclean_dec", expect=3)
+        summary = dsp.load_json(decoded / "summary.json")
+        self.assertTrue(summary["parts"][0]["status"].startswith("invalid: not clean at capture"))
+        self.assertEqual(summary["usable_frames"], 0)
+
+    def test_damaged_or_foreign_parts_are_recaptured_and_never_merged(self):
+        import shutil
+        self.assertEqual(self.capture("cap_a"), 0)
+        self.assertEqual(self.capture("cap_b", gains="5"), 0)
+        a, b = Path(self.tmp.name) / "cap_a", Path(self.tmp.name) / "cap_b"
+        # A part from another session (other TX gain) is not part of this capture.
+        shutil.rmtree(a / "part_001")
+        shutil.copytree(b / "part_001", a / "part_001")
+        summary = dsp.load_json(self.decode(a, "cap_a_dec") / "summary.json")
+        self.assertEqual(summary["parts"][1]["status"], "invalid: captured in another session (other link settings)")
+        self.assertEqual(summary["usable_frames"], 3)
+        # A part whose IQ is gone is recaptured by --resume, not counted as done.
+        (a / "part_000" / "rx_iq.npy").unlink()
+        self.assertEqual(self.capture("cap_a", "--resume"), 0)
+        self.assertTrue((a / "part_000.failed1").exists() and (a / "part_001.failed1").exists())
+        summary = dsp.load_json(self.decode(a, "cap_a_dec2") / "summary.json")
+        self.assertEqual((summary["parts_ok"], summary["usable_frames"]), (2, 6))
+
+    def test_single_bundle_without_frames_per_burst(self):
+        out = Path(self.tmp.name) / "long_bundle"
+        subprocess.run([sys.executable, str(ROOT / "scripts/x410_capture.py"), "generate", "--output", str(out),
+                        "--frames", "5"], check=True, capture_output=True)
+        self.assertTrue((out / "waveform.json").exists())
+        self.assertFalse((out / "dataset.json").exists())
+
+    def test_selftest_dataset_with_a_missing_part(self):
+        import shutil
+        sim = Path(self.tmp.name) / "sim"
+        subprocess.run([sys.executable, str(ROOT / "scripts/x410_capture.py"), "selftest", "--bundle",
+                        str(self.dataset), "--output", str(sim)], check=True, capture_output=True)
+        shutil.rmtree(sim / "part_001")
+        decoded = self.decode(sim, "sim_dec")
+        summary = dsp.load_json(decoded / "summary.json")
+        self.assertEqual(summary["parts_missing"], ["part_001"])
+        self.assertEqual(summary["usable_frames"], 3)
+        with np.load(decoded / "observations.npz") as obs:
+            self.assertEqual(obs["usable"].tolist(), [True] * 3 + [False] * 3)
+            self.assertEqual(obs["part"].tolist(), [0, 0, 0, -1, -1, -1])
+
+
 if __name__ == "__main__":
     unittest.main()

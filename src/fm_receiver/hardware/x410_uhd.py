@@ -9,6 +9,10 @@ radio host run it from inside the bundle:
     python3 x410_uhd.py capture --bundle . --device "addr=192.168.10.2" \
         --freq 2.4e9 --tx-gain 0 --rx-gain 10 --attenuation-db 40 --output cap_001
 
+A dataset (dataset.json + part_*/ bundles) is captured part by part at one TX gain;
+the run stops at the first part that is not clean, and `--resume` with the same
+settings recaptures it and continues.
+
 Nothing is transmitted by `probe`. `capture` refuses to run without a declared
 >= 40 dB measured attenuation between TX/RX0 and RX1.
 """
@@ -18,11 +22,13 @@ from __future__ import annotations
 import argparse
 import datetime
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
 import platform
 import socket
+import uuid
 import sys
 import threading
 import time
@@ -289,6 +295,37 @@ def load_bundle(directory):
     return {"meta": meta, "burst": burst, "layout": layout, "preambles": preambles}
 
 
+def _sha_file(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def load_dataset(directory):
+    """Verify a multi-burst dataset: manifest, shared files, and each part's waveform.json.
+
+    Each part's own files are verified by load_bundle when that part is used.
+    """
+    directory = Path(directory)
+    path = directory / "dataset.json"
+    if not path.exists():
+        raise SystemExit(f"{directory} has no dataset.json")
+    raw = path.read_bytes()
+    manifest = json.loads(raw.decode("utf-8"))
+    if manifest.get("schema") != dsp.SCHEMA or manifest.get("kind") != "x410_waveform_dataset":
+        raise SystemExit(f"{path} is not a schema-{dsp.SCHEMA} X410 dataset: regenerate it with this version")
+    for name, digest in sorted(manifest["files"].items()):
+        if not (directory / name).exists():
+            raise SystemExit(f"Dataset is missing {name}; copy the whole dataset directory")
+        if _sha_file(directory / name) != digest:
+            raise SystemExit(f"{name} does not match dataset.json; regenerate or recopy the dataset")
+    for part in manifest["parts"]:
+        waveform = directory / part["dir"] / "waveform.json"
+        if not waveform.exists():
+            raise SystemExit(f"Dataset is missing {part['dir']}; copy the whole dataset directory")
+        if _sha_file(waveform) != part["waveform_sha256"]:
+            raise SystemExit(f"{part['dir']}/waveform.json does not match dataset.json")
+    return {"manifest": manifest, "id": hashlib.sha256(raw).hexdigest()}
+
+
 RATE_HINT = ("The default 3.84 MS/s needs an FPGA image with DUC/DDC (X4_200 or UC_200) at a 245.76 MHz master "
              "clock: add master_clock_rate=245.76e6 to --device. 250 MHz cannot give 3.84 MS/s exactly, and the "
              "CG_400 image has no DUC/DDC.")
@@ -319,57 +356,93 @@ def cmd_probe(args):
     return 0
 
 
-def cmd_capture(args):
-    att = args.attenuation_db
-    if att is None or not math.isfinite(att) or att < MIN_ATTENUATION_DB:
-        raise SystemExit(f"--attenuation-db must be the measured TX->RX attenuation, >= {MIN_ATTENUATION_DB:g} dB")
-    bundle = load_bundle(args.bundle)
-    layout, burst, meta = bundle["layout"], bundle["burst"], bundle["meta"]
-    rate = layout.sample_rate_hz
-    gains = [float(x) for x in args.tx_gain.split(",")]
-    root = Path(args.output)
-    if root.exists():
-        raise SystemExit(f"{root} already exists; choose a new --output")
+def _open_device(args, rate):
     uhd = _uhd()
     usrp = uhd.usrp.MultiUSRP(args.device)
     info = device_info(uhd, usrp, args.channel)
     if "x410" not in (str(info["pp_string"]) + str(info["mboard_name"])).lower() and not args.allow_non_x410:
         raise RuntimeError("Device does not identify as an X410 (use --allow-non-x410 to override)")
     readback = configure(uhd, usrp, args, rate)
-    root.mkdir(parents=True, exist_ok=False)
+    return uhd, usrp, info, readback
+
+
+def _open_streams(uhd, usrp, args):
     stream_args = uhd.usrp.StreamArgs("fc32", "sc16")
     stream_args.channels = [args.channel]
     tx_stream, rx_stream = usrp.get_tx_stream(stream_args), usrp.get_rx_stream(stream_args)
     usrp.set_time_now(uhd.types.TimeSpec(0.0))
     time.sleep(0.1)
+    return tx_stream, rx_stream
+
+
+def _set_tx_gain(usrp, gain, channel):
+    usrp.set_tx_gain(gain, channel)
+    time.sleep(0.2)
+    return float(usrp.get_tx_gain(channel))
+
+
+def _capture_to(out, session, bundle, gain, actual_gain, extra=None):
+    """One timed capture of one bundle into `out`: rx_iq.npy + capture.json. Returns (record, line)."""
+    uhd, usrp, tx_stream, rx_stream, args, info, readback, att = session
+    layout, burst, meta = bundle["layout"], bundle["burst"], bundle["meta"]
+    rate = layout.sample_rate_hz
+    iq, events, timing = timed_capture(uhd, usrp, tx_stream, rx_stream, burst, rate, args.lead_s, args.tail_s)
+    np.save(out / "rx_iq.npy", iq)
+    check = quick_check(iq, bundle, layout, timing, events)
+    record = {"schema": dsp.SCHEMA, "kind": "x410_loopback_capture",
+              "utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "bundle_burst_sha256": meta["burst"]["sha256"], "bundle_layout_id": meta["layout_id"],
+              "requested": {"device": args.device, "channel": args.channel, "freq_hz": args.freq,
+                            "lo_offset_hz": args.lo_offset, "tx_gain_db": gain, "rx_gain_db": args.rx_gain,
+                            "tx_antenna": args.tx_antenna, "rx_antenna": args.rx_antenna,
+                            "sample_rate_hz": rate, "lead_s": args.lead_s, "tail_s": args.tail_s},
+              "readback": dict(readback, tx_gain_db=actual_gain), "attenuation_db": att,
+              "setup_note": args.note, "device": info, "timing": timing, "events": events,
+              "rx_iq_sha256": dsp.sha256_array(iq), "quick_check": check}
+    if "dataset_part" in meta:
+        record["dataset_part"] = meta["dataset_part"]
+    record.update(extra or {})
+    dsp.save_json(out / "capture.json", record)
+    line = (f"[{out.name}] tx_gain={actual_gain:g} dB status={check['status']} "
+            f"EsN0~{check.get('es_n0_db_estimate', float('nan')):.1f} dB peak={check['rx_peak_fs']:.3f} FS "
+            f"usable={check.get('usable_frames', 0)}/{meta['num_frames']} events={len(events)}")
+    if check.get("problems"):
+        line += "  <- " + "; ".join(check["problems"])
+    print(line, flush=True)
+    return record, line
+
+
+def _check_attenuation(att):
+    if att is None or not math.isfinite(att) or att < MIN_ATTENUATION_DB:
+        raise SystemExit(f"--attenuation-db must be the measured TX->RX attenuation, >= {MIN_ATTENUATION_DB:g} dB")
+
+
+def cmd_capture(args):
+    att = args.attenuation_db
+    _check_attenuation(att)
+    if (Path(args.bundle) / "dataset.json").exists():
+        return capture_dataset(args)
+    if args.resume:
+        raise SystemExit("--resume is for dataset captures (a directory with dataset.json)")
+    bundle = load_bundle(args.bundle)
+    layout, meta = bundle["layout"], bundle["meta"]
+    rate = layout.sample_rate_hz
+    gains = [float(x) for x in args.tx_gain.split(",")]
+    root = Path(args.output)
+    if root.exists():
+        raise SystemExit(f"{root} already exists; choose a new --output")
+    uhd, usrp, info, readback = _open_device(args, rate)
+    root.mkdir(parents=True, exist_ok=False)
+    tx_stream, rx_stream = _open_streams(uhd, usrp, args)
+    session = (uhd, usrp, tx_stream, rx_stream, args, info, readback, att)
     summary, statuses, aborted = [], [], None
     for index, gain in enumerate(gains):
-        usrp.set_tx_gain(gain, args.channel)
-        time.sleep(0.2)
-        actual_gain = float(usrp.get_tx_gain(args.channel))
+        actual_gain = _set_tx_gain(usrp, gain, args.channel)
         out = root / (f"g{index:02d}_tx{gain:g}dB" if len(gains) > 1 else "capture")
         out.mkdir()
-        iq, events, timing = timed_capture(uhd, usrp, tx_stream, rx_stream, burst, rate, args.lead_s, args.tail_s)
-        np.save(out / "rx_iq.npy", iq)
-        check = quick_check(iq, bundle, layout, timing, events)
-        record = {"schema": dsp.SCHEMA, "kind": "x410_loopback_capture",
-                  "utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                  "bundle_burst_sha256": meta["burst"]["sha256"], "bundle_layout_id": meta["layout_id"],
-                  "requested": {"device": args.device, "channel": args.channel, "freq_hz": args.freq,
-                                "lo_offset_hz": args.lo_offset, "tx_gain_db": gain, "rx_gain_db": args.rx_gain,
-                                "tx_antenna": args.tx_antenna, "rx_antenna": args.rx_antenna,
-                                "sample_rate_hz": rate, "lead_s": args.lead_s, "tail_s": args.tail_s},
-                  "readback": dict(readback, tx_gain_db=actual_gain), "attenuation_db": att,
-                  "setup_note": args.note, "device": info, "timing": timing, "events": events,
-                  "rx_iq_sha256": dsp.sha256_array(iq), "quick_check": check}
-        dsp.save_json(out / "capture.json", record)
+        record, line = _capture_to(out, session, bundle, gain, actual_gain)
+        check, events, timing = record["quick_check"], record["events"], record["timing"]
         statuses.append(check["status"])
-        line = (f"[{out.name}] tx_gain={actual_gain:g} dB status={check['status']} "
-                f"EsN0~{check.get('es_n0_db_estimate', float('nan')):.1f} dB peak={check['rx_peak_fs']:.3f} FS "
-                f"usable={check.get('usable_frames', 0)}/{meta['num_frames']} events={len(events)}")
-        if check.get("problems"):
-            line += "  <- " + "; ".join(check["problems"])
-        print(line, flush=True)
         summary.append(line)
         if timing["rx_thread_alive"]:
             aborted = "stream events (RX thread stuck; restart the tool before capturing again)"
@@ -392,6 +465,142 @@ def cmd_capture(args):
     return 1 if "check" in statuses else 3
 
 
+def verify_part_capture(directory, part, session_id):
+    """(ok, reason) for one captured dataset part: clean, this part's burst, this session, intact IQ."""
+    directory = Path(directory)
+    try:
+        record = dsp.load_json(directory / "capture.json")
+    except (OSError, ValueError) as exc:
+        return False, f"capture.json unreadable ({exc.__class__.__name__})"
+    try:
+        status = record["quick_check"]["status"]
+        if status != "ok":
+            return False, f"not clean at capture ({status})"
+        if record["bundle_burst_sha256"] != part["burst_sha256"]:
+            return False, "captured from another burst"
+        if (record.get("dataset_part") or {}).get("first_frame") != part["first_frame"]:
+            return False, "dataset part number does not match"
+        if record.get("session_id") != session_id:
+            return False, "captured in another session (other link settings)"
+        iq = np.load(directory / "rx_iq.npy")
+        if dsp.sha256_array(iq) != record["rx_iq_sha256"]:
+            return False, "rx_iq.npy does not match capture.json"
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return False, f"incomplete ({exc.__class__.__name__}: {exc})"
+    return True, "ok"
+
+
+def _write_json_atomic(path, value):
+    tmp = Path(str(path) + ".tmp")
+    dsp.save_json(tmp, value)
+    os.replace(tmp, path)
+
+
+def capture_dataset(args):
+    """Capture every part of a dataset at one TX gain; stop at the first part that is not clean.
+
+    A part counts as done only when its quick check is "ok" (no stream events, no clipping,
+    all frames usable). `--resume` with the same settings keeps done parts, moves any other
+    attempt aside as part_*.failedN, and continues with fresh streams.
+    """
+    dataset = load_dataset(args.bundle)
+    manifest = dataset["manifest"]
+    gains = args.tx_gain.split(",")
+    if len(gains) != 1:
+        raise SystemExit("A dataset is captured at one TX gain; find the gain with a single bundle sweep first")
+    gain = float(gains[0])
+    rate = dsp.Layout.from_json(manifest["layout"]).sample_rate_hz
+    root = Path(args.output)
+    settings = {"dataset_id": dataset["id"], "device": args.device, "channel": args.channel, "freq_hz": args.freq,
+                "lo_offset_hz": args.lo_offset, "tx_gain_db": gain, "rx_gain_db": args.rx_gain,
+                "tx_antenna": args.tx_antenna, "rx_antenna": args.rx_antenna,
+                "attenuation_db": args.attenuation_db, "lead_s": args.lead_s, "tail_s": args.tail_s}
+    session_path = root / "session.json"
+    session_id = None
+    if root.exists():
+        if not args.resume:
+            raise SystemExit(f"{root} already exists; add --resume to continue this dataset capture, "
+                             "or choose a new --output")
+        if session_path.exists():
+            previous = dsp.load_json(session_path)
+            changed = sorted(k for k in settings if previous["settings"].get(k) != settings[k])
+            if changed:
+                raise SystemExit("--resume must repeat the original settings; changed: " + ", ".join(changed))
+            session_id = previous["session_id"]
+        elif any(root.glob("part_*")):
+            raise SystemExit(f"{root} holds parts but no session.json; it is not a capture this tool can resume")
+    lock = root / "capture.lock"
+    parts = manifest["parts"]
+    todo = [p for p in parts if not verify_part_capture(root / p["dir"], p, session_id)[0]]
+    if not todo:
+        print(f"All {len(parts)} parts are already captured in {root}")
+        return 0
+    # Verify every remaining part before touching the radio: a bad copy must not surface mid-run.
+    for part in todo:
+        if load_bundle(Path(args.bundle) / part["dir"])["meta"]["burst"]["sha256"] != part["burst_sha256"]:
+            raise SystemExit(f"{part['dir']}: burst does not match dataset.json")
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        raise SystemExit(f"{lock} exists: another capture is writing here. Delete it only if no capture is running.")
+    with os.fdopen(fd, "w") as handle:
+        handle.write(f"{os.getpid()} {socket.gethostname()}\n")
+    try:
+        return _capture_dataset_locked(args, manifest, settings, root, session_path, session_id, todo, gain, rate)
+    finally:
+        lock.unlink()
+
+
+def _capture_dataset_locked(args, manifest, settings, root, session_path, session_id, todo, gain, rate):
+    parts = manifest["parts"]
+    uhd, usrp, info, readback = _open_device(args, rate)
+    if session_id is None:
+        session_id = uuid.uuid4().hex
+        _write_json_atomic(session_path, {"schema": dsp.SCHEMA, "kind": "x410_dataset_capture",
+                                          "session_id": session_id,
+                                          "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                                          "settings": settings, "num_frames": manifest["num_frames"],
+                                          "num_parts": len(parts), "setup_note": args.note})
+    tx_stream, rx_stream = _open_streams(uhd, usrp, args)
+    session = (uhd, usrp, tx_stream, rx_stream, args, info, readback, args.attenuation_db)
+    actual_gain = _set_tx_gain(usrp, gain, args.channel)
+    print(f"Capturing {len(todo)} of {len(parts)} parts ({len(parts) - len(todo)} already done)", flush=True)
+    stopped = None
+    with open(root / "summary.txt", "a", encoding="utf-8") as log:
+        for part in todo:
+            out = root / part["dir"]
+            if out.exists():
+                attempt = 1
+                while out.with_name(f"{out.name}.failed{attempt}").exists():
+                    attempt += 1
+                out.rename(out.with_name(f"{out.name}.failed{attempt}"))
+            bundle = load_bundle(Path(args.bundle) / part["dir"])
+            if bundle["meta"]["burst"]["sha256"] != part["burst_sha256"]:
+                raise SystemExit(f"{part['dir']}: burst does not match dataset.json")
+            out.mkdir()
+            record, line = _capture_to(out, session, bundle, gain, actual_gain, {"session_id": session_id})
+            log.write(line + "\n")
+            log.flush()
+            check, events = record["quick_check"], record["events"]
+            if record["timing"]["rx_thread_alive"]:
+                stopped = "stream events (RX thread stuck; restart the tool)"
+            elif events:
+                stopped = "stream events (stream state is not trusted)"
+            elif check["status"] != "ok":
+                stopped = f"{part['dir']} status {check['status']}: " + "; ".join(check.get("problems", []))
+            if stopped:
+                log.write(f"stopped: {stopped}\n")
+                break
+    good = [p for p in parts if verify_part_capture(root / p["dir"], p, session_id)[0]]
+    done, frames = len(good), sum(p["num_frames"] for p in good)
+    print(f"{done}/{len(parts)} parts captured cleanly ({frames}/{manifest['num_frames']} frames) in {root}")
+    if stopped:
+        print(f"Stopped: {stopped}\nFix the cause, then rerun the same command with --resume.", file=sys.stderr)
+        return 2 if stopped.startswith("stream") else 1
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
@@ -401,8 +610,10 @@ def main(argv=None):
     probe.add_argument("--bundle", help="Check the bundle's sample rate")
     probe.add_argument("--rate", type=float)
     probe.add_argument("--output", help="Also write the probe report as JSON")
-    cap = sub.add_parser("capture", help="Timed TX burst + RX capture for one or more TX gains")
-    cap.add_argument("--bundle", required=True)
+    cap = sub.add_parser("capture", help="Timed TX burst + RX capture for one or more TX gains, or a whole dataset")
+    cap.add_argument("--bundle", required=True, help="A bundle, or a dataset directory (dataset.json + part_*/)")
+    cap.add_argument("--resume", action="store_true",
+                     help="Dataset only: continue an interrupted capture in --output with the same settings")
     cap.add_argument("--device", required=True)
     cap.add_argument("--freq", type=float, required=True)
     cap.add_argument("--tx-gain", required=True, help="dB; a comma list sweeps TX gain in one session")
