@@ -1,0 +1,317 @@
+{
+  "mode": "formal",
+  "run": "results/runs/b1_ablation/20261201T130543552033Z",
+  "selection": "results/b1_ablation_analysis/20261201T130543552033Z/dev/selection.json",
+  "bootstrap_seed": 20261202,
+  "bootstrap_replicates": 2000,
+  "selection_sha256": "5e44b0e5e87ad1f1a8c2bf512492d8567b22d3042039117f0d29a1125c5ade17",
+  "dataset_sha256": "9e6a50f8010f488812e04c98d60245eec434929d101150dee7c27b6f68948d7b",
+  "arms": {
+    "A": "l4_g05",
+    "A0": "l4_g0",
+    "D": "l2_g05"
+  },
+  "checkpoint_sha256": {
+    "42": {
+      "l4_g05_last": "0a9ff43464b9907dda7ea9c934bfc6f37a1e67fffe6adba457b996565a58e8fa",
+      "l4_g0_last": "cceb734bc43b4d373015189cc35dc1a229690c0fe15b5c01c46958e257f995a5",
+      "l2_g05_last": "26573204053ff9d0e58d57ab8f3f15b8421c20791a356ed4102f180c97dba4b9"
+    },
+    "43": {
+      "l4_g05_last": "37ccba8f748ae8d8bb3b491b1723ef1eccae99cf2d843bf7041ab1dee12381aa",
+      "l4_g0_last": "251e64cfdfbacb089d4a3d698cfc0c3eb5f091f62aa589276da73afd0e58edd9",
+      "l2_g05_last": "0f1d3b72456260b610a3ca02ab64158a9fd589b8351d215ad286d9ea74fb097c"
+    }
+  },
+  "x10": [
+    {
+      "seed": 42,
+      "channel": "awgn",
+      "receiver": "b0",
+      "x10": 4.431785085935532,
+      "kind": "exact",
+      "x10_lo": 4.431785085935532,
+      "x10_hi": 4.431785085935532
+    },
+    {
+      "seed": 42,
+      "channel": "awgn",
+      "receiver": "l4_g05_last",
+      "x10": 3.520999558495752,
+      "kind": "exact",
+      "x10_lo": 3.520999558495752,
+      "x10_hi": 3.520999558495752
+    },
+    {
+      "seed": 42,
+      "channel": "awgn",
+      "receiver": "l4_g0_last",
+      "x10": 3.5577952230270733,
+      "kind": "exact",
+      "x10_lo": 3.5577952230270733,
+      "x10_hi": 3.5577952230270733
+    },
+    {
+      "seed": 42,
+      "channel": "awgn",
+      "receiver": "l2_g05_last",
+      "x10": 3.5320607347518553,
+      "kind": "exact",
+      "x10_lo": 3.5320607347518553,
+      "x10_hi": 3.5320607347518553
+    },
+    {
+      "seed": 42,
+      "channel": "tdl-a",
+      "receiver": "b0",
+      "x10": 5.727810912244688,
+      "kind": "exact",
+      "x10_lo": 5.727810912244688,
+      "x10_hi": 5.727810912244688
+    },
+    {
+      "seed": 42,
+      "channel": "tdl-a",
+      "receiver": "l4_g05_last",
+      "x10": 4.753546784103565,
+      "kind": "exact",
+      "x10_lo": 4.753546784103565,
+      "x10_hi": 4.753546784103565
+    },
+    {
+      "seed": 42,
+      "channel": "tdl-a",
+      "receiver": "l4_g0_last",
+      "x10": 4.696720039896242,
+      "kind": "exact",
+      "x10_lo": 4.696720039896242,
+      "x10_hi": 4.696720039896242
+    },
+    {
+      "seed": 42,
+      "channel": "tdl-a",
+      "receiver": "l2_g05_last",
+      "x10": 4.753962679485897,
+      "kind": "exact",
+      "x10_lo": 4.753962679485897,
+      "x10_hi": 4.753962679485897
+    },
+    {
+      "seed": 43,
+      "channel": "awgn",
+      "receiver": "b0",
+      "x10": 4.431785085935532,
+      "kind": "exact",
+      "x10_lo": 4.431785085935532,
+      "x10_hi": 4.431785085935532
+    },
+    {
+      "seed": 43,
+      "channel": "awgn",
+      "receiver": "l4_g05_last",
+      "x10": 3.54327618736144,
+      "kind": "exact",
+      "x10_lo": 3.54327618736144,
+      "x10_hi": 3.54327618736144
+    },
+    {
+      "seed": 43,
+      "channel": "awgn",
+      "receiver": "l4_g0_last",
+      "x10": 3.5290854164770913,
+      "kind": "exact",
+      "x10_lo": 3.5290854164770913,
+      "x10_hi": 3.5290854164770913
+    },
+    {
+      "seed": 43,
+      "channel": "awgn",
+      "receiver": "l2_g05_last",
+      "x10": 3.5239708707581436,
+      "kind": "exact",
+      "x10_lo": 3.5239708707581436,
+      "x10_hi": 3.5239708707581436
+    },
+    {
+      "seed": 43,
+      "channel": "tdl-a",
+      "receiver": "b0",
+      "x10": 5.727810912244688,
+      "kind": "exact",
+      "x10_lo": 5.727810912244688,
+      "x10_hi": 5.727810912244688
+    },
+    {
+      "seed": 43,
+      "channel": "tdl-a",
+      "receiver": "l4_g05_last",
+      "x10": 4.655394821324119,
+      "kind": "exact",
+      "x10_lo": 4.655394821324119,
+      "x10_hi": 4.655394821324119
+    },
+    {
+      "seed": 43,
+      "channel": "tdl-a",
+      "receiver": "l4_g0_last",
+      "x10": 4.661316902278326,
+      "kind": "exact",
+      "x10_lo": 4.661316902278326,
+      "x10_hi": 4.661316902278326
+    },
+    {
+      "seed": 43,
+      "channel": "tdl-a",
+      "receiver": "l2_g05_last",
+      "x10": 4.661013308399503,
+      "kind": "exact",
+      "x10_lo": 4.661013308399503,
+      "x10_hi": 4.661013308399503
+    }
+  ],
+  "status": "do_not_adopt",
+  "category": "N",
+  "reason": "本轮不采用",
+  "locked_arm": "l4_g05",
+  "issues": [],
+  "comparisons": {
+    "depth": [
+      {
+        "channel": "awgn",
+        "a": "l4_g05_last",
+        "b": "l2_g05_last",
+        "rows": [
+          {
+            "effect": "depth",
+            "seed": 42,
+            "channel": "awgn",
+            "a": "l4_g05_last",
+            "b": "l2_g05_last",
+            "delta_lo": -0.011061176256103256,
+            "delta_hi": -0.011061176256103256,
+            "delta": -0.011061176256103256,
+            "ci_lo": -0.03661154463491527,
+            "ci_hi": 0.014060055709347376,
+            "censored": false
+          },
+          {
+            "effect": "depth",
+            "seed": 43,
+            "channel": "awgn",
+            "a": "l4_g05_last",
+            "b": "l2_g05_last",
+            "delta_lo": 0.019305316603296152,
+            "delta_hi": 0.019305316603296152,
+            "delta": 0.019305316603296152,
+            "ci_lo": -0.0020255772637542747,
+            "ci_hi": 0.0414106443817555,
+            "censored": false
+          }
+        ],
+        "two_repeats_detected": false
+      },
+      {
+        "channel": "tdl-a",
+        "a": "l4_g05_last",
+        "b": "l2_g05_last",
+        "rows": [
+          {
+            "effect": "depth",
+            "seed": 42,
+            "channel": "tdl-a",
+            "a": "l4_g05_last",
+            "b": "l2_g05_last",
+            "delta_lo": -0.0004158953823321099,
+            "delta_hi": -0.0004158953823321099,
+            "delta": -0.0004158953823321099,
+            "ci_lo": -0.02384585138971762,
+            "ci_hi": 0.022077444118585914,
+            "censored": false
+          },
+          {
+            "effect": "depth",
+            "seed": 43,
+            "channel": "tdl-a",
+            "a": "l4_g05_last",
+            "b": "l2_g05_last",
+            "delta_lo": -0.005618487075383705,
+            "delta_hi": -0.005618487075383705,
+            "delta": -0.005618487075383705,
+            "ci_lo": -0.02580625262678462,
+            "ci_hi": 0.013633155732109735,
+            "censored": false
+          }
+        ],
+        "two_repeats_detected": false
+      }
+    ],
+    "gamma": [
+      {
+        "channel": "awgn",
+        "a": "l4_g05_last",
+        "b": "l4_g0_last",
+        "rows": [
+          {
+            "effect": "gamma",
+            "seed": 42,
+            "channel": "awgn",
+            "a": "l4_g05_last",
+            "b": "l4_g0_last",
+            "delta_lo": -0.036795664531321215,
+            "delta_hi": -0.036795664531321215,
+            "delta": -0.036795664531321215,
+            "ci_lo": -0.06292153949911969,
+            "ci_hi": -0.01233910264339494,
+            "censored": false
+          },
+          {
+            "effect": "gamma",
+            "seed": 43,
+            "channel": "awgn",
+            "a": "l4_g05_last",
+            "b": "l4_g0_last",
+            "delta_lo": 0.014190770884348503,
+            "delta_hi": 0.014190770884348503,
+            "delta": 0.014190770884348503,
+            "ci_lo": -0.008751474684606996,
+            "ci_hi": 0.035797552712042276,
+            "censored": false
+          }
+        ]
+      },
+      {
+        "channel": "tdl-a",
+        "a": "l4_g05_last",
+        "b": "l4_g0_last",
+        "rows": [
+          {
+            "effect": "gamma",
+            "seed": 42,
+            "channel": "tdl-a",
+            "a": "l4_g05_last",
+            "b": "l4_g0_last",
+            "delta_lo": 0.056826744207323365,
+            "delta_hi": 0.056826744207323365,
+            "delta": 0.056826744207323365,
+            "ci_lo": 0.03242361600373796,
+            "ci_hi": 0.08194657296178239,
+            "censored": false
+          },
+          {
+            "effect": "gamma",
+            "seed": 43,
+            "channel": "tdl-a",
+            "a": "l4_g05_last",
+            "b": "l4_g0_last",
+            "delta_lo": -0.005922080954206876,
+            "delta_hi": -0.005922080954206876,
+            "delta": -0.005922080954206876,
+            "ci_lo": -0.026481048701688548,
+            "ci_hi": 0.014151484109574806,
+            "censored": false
+          }
+        ]
+      }
+    ]
+  }
+}

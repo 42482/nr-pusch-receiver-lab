@@ -1,0 +1,22 @@
+"""Digest of fixed B1-ablation training batches (seed 42/43, steps 0 and 25000) on this node's cuda:0."""
+import hashlib, sys, torch
+from fm_receiver.config import load_experiment
+from fm_receiver.e2e_model import E2EModel
+from fm_receiver.runtime import seed_all
+from fm_receiver.training.data import TrainingData
+from fm_receiver.training.stages import TrainOptions
+exp, _ = load_experiment("configs/experiments/b1_ablation/l2_g05.toml")
+for seed in (42, 43):
+    opts = TrainOptions.from_experiment(exp, "outer", seed)
+    seed_all(seed, "cuda:0", exp.link.runtime.cpu_threads)
+    model = E2EModel(exp.link, "cuda:0", seed)
+    data = TrainingData(model, opts)
+    for step in (0, 25000):
+        h = hashlib.sha256()
+        for off in range(0, 16, 4):
+            b = data.batch(step, off, 4)
+            for t in (b.observation.y, b.observation.no, b.labels.tb_bits, b.labels.mapper_bits):
+                h.update(t.detach().cpu().contiguous().numpy().tobytes())
+            if b.h_true is not None:
+                h.update(b.h_true.detach().cpu().contiguous().numpy().tobytes())
+        print(f"seed {seed} step {step} {h.hexdigest()[:16]}")
