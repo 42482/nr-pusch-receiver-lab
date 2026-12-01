@@ -30,8 +30,12 @@ class OuterTransformer(nn.Module):
                                            batch_first=True, norm_first=True)
         self.transformer = nn.TransformerEncoder(layer, config.num_layers, enable_nested_tensor=False)
         self.readout = nn.Linear(config.d_model, 2)
+        # Created only when enabled, so configurations without it keep identical parameters and RNG use.
+        self.chest = nn.Linear(config.d_model, 2) if config.chest_readout else None
 
-    def forward(self, observation, h_hat):
+    def forward(self, observation, h_hat, return_chest=False):
+        """Mapper LLR [B,1,bits]; with return_chest also the channel readout on every RE (normalized by
+        `scale`, the RMS of y that also normalizes the inputs) and that scale [B,1,1]."""
         if observation.layout_id != self.layout_id:
             raise ValueError("Outer receiver layout mismatch")
         y, h = observation.y[:, 0, 0], h_hat[:, 0, 0, 0, 0]
@@ -49,4 +53,10 @@ class OuterTransformer(nn.Module):
         x = self.embedding(features).permute(0, 2, 3, 1)
         x = x + self.symbol_position + self.frequency_position + self.resource_embedding(self.types)
         x = self.transformer(x.flatten(1, 2))
-        return self.readout(x[:, self.data_indices]).reshape(len(y), 1, -1)
+        llr = self.readout(x[:, self.data_indices]).reshape(len(y), 1, -1)
+        if not return_chest:
+            return llr
+        if self.chest is None:
+            raise ValueError("This outer receiver has no channel readout (chest_readout = false)")
+        chest = self.chest(x).reshape(len(y), *y.shape[-2:], 2)
+        return llr, torch.complex(chest[..., 0], chest[..., 1]), scale

@@ -166,6 +166,8 @@ class OuterModelConfig:
     ffn_dim: int = 512
     dropout: float = 0.0
     noise_feature: bool = True
+    # Extra readout of the channel on every RE, supervised by the true channel during training only.
+    chest_readout: bool = False
 
     def validate(self):
         _validate_transformer(self)
@@ -287,11 +289,15 @@ class StageConfig:
     max_hours: float
     data: DataConfig
     init: dict[str, str] = field(default_factory=dict)
+    # Weight of the channel-estimate MSE added to the training loss (needs model.outer.chest_readout).
+    chest_loss_weight: float = 0.0
 
     def validate(self):
         if min(self.steps, self.batch_size, self.microbatch, self.eval_interval,
                self.validation_frames, self.patience) <= 0:
             raise ValueError("Training counts must be positive")
+        if not math.isfinite(self.chest_loss_weight) or self.chest_loss_weight < 0:
+            raise ValueError("chest_loss_weight must be finite and nonnegative")
         if self.batch_size % self.microbatch:
             raise ValueError("microbatch must divide effective batch size")
         if any(not math.isfinite(x) or x <= 0 for x in (self.max_hours, self.learning_rate)):

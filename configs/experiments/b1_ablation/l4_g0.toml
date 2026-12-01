@@ -1,0 +1,53 @@
+# B1 ablation arm l4_g0: outer receiver with 4 Transformer layers, channel-estimate auxiliary loss weight 0.0.
+# Differs from b1.toml in label, num_layers, chest_readout, steps/patience, chest_loss_weight and seed_stride.
+# patience 161 > 160 validations: every arm runs the full 40000 steps (primary comparison uses last.pt).
+# seed_stride 1e6 keeps the training streams of seeds 42 and 43 disjoint.
+label = "b1_l4_g0"
+system = "../../system/pusch_4prb_mcs9.toml"
+
+[receiver]
+kind = "b1"
+
+[model.outer]
+embed_channels = [64, 128]
+kernel_size = 3
+d_model = 128
+num_layers = 4
+num_heads = 8
+ffn_dim = 512
+dropout = 0.0
+noise_feature = true
+chest_readout = false
+
+[training]
+seeds = [42, 43]
+weight_decay = 1e-4
+gradient_clip = 1.0
+
+[training.overfit]
+frames = 64
+channel = "awgn"
+snr_db = 2.0
+seed_base = 100000
+max_steps = 4000
+eval_interval = 50
+mapper_ber_max = 1e-3
+
+[training.stages.outer]
+steps = 40000
+learning_rate = 1e-3
+batch_size = 16
+microbatch = 4
+eval_interval = 250
+validation_frames = 4096
+patience = 161
+chest_loss_weight = 0.0
+max_hours = 8.0
+
+[training.stages.outer.data]
+channels = ["awgn", "tdl-a"]
+channel_weights = [0.5, 0.5]
+snr_db = [-4.0, 12.0]
+train_seed_base = 1000000
+seed_stride = 1000000
+validation_seed_base = 50000000

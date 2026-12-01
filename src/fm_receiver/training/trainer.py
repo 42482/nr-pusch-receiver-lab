@@ -37,6 +37,10 @@ def build_training(experiment: Experiment, device, options):
     outer = OuterTransformer(model.components.adapter, experiment.model.outer) if "outer" in stage.networks else None
     inner = GroupedECCT(codec, experiment.model.inner) if "inner" in stage.networks else None
     networks = NeuralReceiverNetwork(model.components, outer, codec, inner, front=stage.front).to(device)
+    if options.chest_loss_weight > 0:
+        if outer is None or not outer.config.chest_readout or stage.front != "outer":
+            raise ValueError("chest_loss_weight needs a trained outer receiver with model.outer.chest_readout = true")
+        networks.chest_loss_weight = options.chest_loss_weight
     return model, codec, networks
 
 
@@ -77,7 +81,7 @@ def optimizer_step(data, networks, optimizer, options, step, microbatch):
 def validate(data, networks, options):
     networks.eval()
     counts = ErrorCounts()
-    total_loss = total_bce = errors = bits = 0
+    total_loss = total_bce = errors = bits = total_chest = 0
     total = options.overfit_config.frames if options.overfit else options.validation_frames
     for offset in range(0, total, options.microbatch):
         size = min(options.microbatch, total - offset)
@@ -86,11 +90,14 @@ def validate(data, networks, options):
         counts.update(batch.labels.tb_bits, ReceiverResult(*output))
         total_loss += float(loss) * size
         total_bce += float(bce) * size
+        if networks.chest_loss_weight > 0:
+            total_chest += networks.last_chest_mse * size
         errors += error
         bits += batch.labels.mapper_bits.numel()
     networks.train()
+    extra = {"chest_mse": total_chest / total} if networks.chest_loss_weight > 0 else {}
     return {"loss": total_loss / total, "mapper_bce": total_bce / total,
-            "mapper_ber": errors / bits, **counts.to_dict()}
+            "mapper_ber": errors / bits, **extra, **counts.to_dict()}
 
 
 def oracle_check(model, codec):

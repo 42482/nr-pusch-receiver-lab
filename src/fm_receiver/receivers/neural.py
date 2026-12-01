@@ -20,6 +20,9 @@ class NeuralReceiverNetwork(nn.Module):
         # The link owns its PHY modules and codec. Keep them out of the trainable module tree.
         object.__setattr__(self, "components", components)
         object.__setattr__(self, "codec", codec)
+        # Set by the trainer for the outer/joint stages; 0 keeps the original Mapper-BCE objective.
+        self.chest_loss_weight = 0.0
+        self.last_chest_mse = None
 
     def front_llr(self, observation):
         """Return mapper LLR, channel estimate and estimation error variance."""
@@ -38,10 +41,32 @@ class NeuralReceiverNetwork(nn.Module):
             return self.components.receiver.decoder(llr)
         return self.codec.to_tb(decoded)
 
+    def chest_mse(self, batch):
+        """Mapper LLR and mean |h_readout - h_true/scale|^2 over all REs (AWGN: the true channel is 1)."""
+        observation = batch.observation
+        with torch.no_grad():
+            h, _ = self.components.receiver.channel_estimator(observation.y, observation.no)
+        llr, chest, scale = self.outer(observation, h, return_chest=True)
+        if batch.h_true is None:
+            target = torch.ones_like(chest)
+        else:
+            if batch.h_true.shape[1:5] != (1, 1, 1, 1):
+                raise ValueError("Channel supervision supports one receive antenna and one stream")
+            target = batch.h_true[:, 0, 0, 0, 0].to(chest.dtype)
+        return llr, (chest - target / scale).abs().square().mean()
+
     def loss(self, batch, decode=False):
-        llr, _, _ = self.front_llr(batch.observation)
+        chest_mse = None
+        if self.chest_loss_weight > 0:
+            llr, chest_mse = self.chest_mse(batch)
+            self.last_chest_mse = float(chest_mse.detach())
+        else:
+            llr, _, _ = self.front_llr(batch.observation)
         bit_loss = F.binary_cross_entropy_with_logits(llr, batch.labels.mapper_bits)
         loss = bit_loss if self.outer is not None else llr.new_zeros(())
+        if chest_mse is not None and self.training:
+            # Training objective only; validation keeps loss = BCE and reports the MSE separately.
+            loss = loss + self.chest_loss_weight * chest_mse
         decoded = None
         if self.inner is not None:
             codec = self.codec

@@ -23,6 +23,7 @@ def main():
     parser.add_argument("--digest", choices=("batch", "shard"))
     parser.add_argument("--column", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--per-frame", action="store_true", help="Save paired error counts for each frame")
     args = parser.parse_args()
     columns = {}
     for column in args.column:
@@ -44,7 +45,8 @@ def main():
         evaluate(args.dataset, args.receiver, data_path(args.output), root, device=args.device, resume=args.resume,
                  points=parse_points(args.points) if args.points is not None else None, columns=columns,
                  stop=args.stop, min_frames=args.min_frames, target_block_errors=args.target_block_errors,
-                 digest=args.digest, artifact_root=args.artifact_root.resolve() if args.artifact_root else None)
+                 digest=args.digest, artifact_root=args.artifact_root.resolve() if args.artifact_root else None,
+                 per_frame=args.per_frame)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
 

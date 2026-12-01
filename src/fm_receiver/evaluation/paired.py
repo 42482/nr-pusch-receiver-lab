@@ -23,6 +23,7 @@ from ..runtime import resolve_device, seed_all
 
 BATCH_SIZE = 16
 _OPTIONS = {"b0": None, "b1": "checkpoint", "b2": "checkpoint", "decoder": "checkpoint", "nrx": "predictions"}
+_FRAME_FIELDS = {"tb_error": np.dtype(bool), "crc_ok": np.dtype(bool), "bit_errors": np.dtype(np.int32)}
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,7 @@ class ReceiverSpec:
     name: str
     kind: str
     reference: str | None = None
+    checkpoint_sha256: str | None = None
 
 
 def parse_receiver(value):
@@ -98,7 +100,70 @@ def _point_batches(directory, entries, manifest, replay_sources, components, all
         yield parts
 
 
-def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, observation_digest, on_result):
+def _record_frames(arrays, name, target, result):
+    bit_errors = (target != result.tb_hat).sum(dim=(-2, -1), dtype=torch.int32).cpu().numpy()
+    arrays[f"{name}/bit_errors"].append(bit_errors)
+    arrays[f"{name}/tb_error"].append(bit_errors != 0)
+    arrays[f"{name}/crc_ok"].append(result.tb_crc[:, 0].bool().cpu().numpy())
+
+
+def _check_frame_counts(arrays, rows, tb_size, frames):
+    ids = arrays["frame_ids"]
+    if ids.dtype != np.int64 or ids.shape != (frames,) or len(np.unique(ids)) != frames or frames <= 0:
+        raise ValueError("Per-frame file must contain the declared number of unique int64 frame IDs")
+    for row in rows:
+        name = row["receiver"]
+        errors, crc, bits = (arrays[f"{name}/{field}"] for field in _FRAME_FIELDS)
+        for field, array in zip(_FRAME_FIELDS, (errors, crc, bits)):
+            if array.dtype != _FRAME_FIELDS[field] or array.shape != ids.shape:
+                raise ValueError(f"Invalid per-frame {field} for {name}")
+        actual = (len(ids), len(ids) * tb_size, int(errors.sum()), int(bits.sum()), int((~crc).sum()))
+        expected = tuple(row[field] for field in ("total_blocks", "total_bits", "block_errors",
+                                                  "bit_errors", "crc_failures"))
+        if (actual != expected or not np.array_equal(errors, bits > 0)
+                or (bits < 0).any() or (bits > tb_size).any()):
+            raise ValueError(f"Per-frame aggregates differ for {name}: {actual} != {expected}")
+
+
+def read_per_frame(output, entry, rows, tb_size):
+    """Verify a point file and its agreement with the corresponding aggregate rows."""
+    path = shards.verify_file(output, entry["path"], entry["sha256"])
+    fields = {"frame_ids"} | {f"{row['receiver']}/{field}" for row in rows for field in _FRAME_FIELDS}
+    arrays = shards.load_npz(path, fields=fields, field_error=f"Unexpected per-frame fields in {path}")
+    _check_frame_counts(arrays, rows, tb_size, entry["frames"])
+    return arrays
+
+
+def _resume_per_frame(output, manifest, selected, names):
+    entries = manifest.get("per_frame")
+    if not isinstance(entries, list):
+        raise ValueError("Invalid per-frame restart point coverage")
+    points = tuple((entry["channel"], entry["snr_db"]) for entry in entries)
+    if points != selected[:len(entries)] or (manifest["status"] == "completed" and points != selected):
+        raise ValueError("Invalid per-frame restart point coverage")
+    committed = set(points)
+    rows_by_point = defaultdict(list)
+    if entries:
+        for row in shards.read_json(output / "metrics.json"):
+            point = row["channel"], row["snr_db"]
+            if point in committed:
+                rows_by_point[point].append(row)
+    rows, all_ids = [], set()
+    for point, entry in zip(selected, entries):
+        point_rows = rows_by_point[point]
+        if [row["receiver"] for row in point_rows] != list(names):
+            raise ValueError(f"Missing or unexpected metric rows for completed point {point}")
+        arrays = read_per_frame(output, entry, point_rows, manifest["tb_size"])
+        ids = arrays["frame_ids"].tolist()
+        if not all_ids.isdisjoint(ids):
+            raise ValueError("Repeated frame IDs across completed points")
+        all_ids.update(ids)
+        rows.extend(point_rows)
+    return entries, rows, all_ids
+
+
+def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, observation_digest, on_result,
+                    frame_arrays):
     counts = {name: ErrorCounts() for name in names}
     total = 0
     for parts in batches:
@@ -113,8 +178,13 @@ def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, 
         batch = ObservationBatch(torch.from_numpy(ids), torch.from_numpy(y).to(device),
                                  torch.from_numpy(no).to(device)[:, None, None], layout_id)
         target = torch.from_numpy(tb).to(device)
+        if frame_arrays is not None:
+            frame_arrays["frame_ids"].append(ids)
         for name, receiver in receivers.items():
-            counts[name].update(target, receiver(batch))
+            result = receiver(batch)
+            counts[name].update(target, result)
+            if frame_arrays is not None:
+                _record_frames(frame_arrays, name, target, result)
         start = 0
         for entry, (part_ids, _, _, _), replays, noise in parts:
             end = start + len(part_ids)
@@ -125,6 +195,8 @@ def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, 
                 for name, replay in replays.items():
                     result = replay(observation)
                     counts[name].update(target[part], result)
+                    if frame_arrays is not None:
+                        _record_frames(frame_arrays, name, target[part], result)
                     if on_result is not None:
                         on_result(name, entry, result)
             for stats in noise:
@@ -141,8 +213,8 @@ def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, 
 @torch.inference_mode()
 def evaluate(directory, specs, output, root, *, device=None, points=None, resume=False, columns=None,
              stop=None, min_frames=None, target_block_errors=None, digest=None, on_result=None,
-             artifact_root=None):
-    """Evaluate one dataset. The optional callback receives NRX results by shard."""
+             artifact_root=None, per_frame=False):
+    """Evaluate one dataset, optionally saving per-frame results for point-wise restart."""
     directory = Path(directory)
     output = output_path(output, directory)
     metadata = shards.read_manifest(directory)
@@ -174,6 +246,8 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
         if key is not None:
             predictions = spec.kind == "nrx"
             path, actual = resolve_artifact(spec.reference, artifact_root or root, predictions=predictions)
+            if spec.checkpoint_sha256 is not None and spec.checkpoint_sha256 != actual:
+                raise ValueError(f"Checkpoint SHA256 mismatch: {path}")
             output_path(output, path if predictions else path.parent)
             sources[spec.name] = path
             record.update({key: str(path), "sha256": actual})
@@ -189,12 +263,18 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
                               for name, record in records.items()},
                 "receiver_order": list(records), "evaluation": asdict(rule), "columns": columns,
                 "points": [list(point) for point in selected], "source_hashes": hashes}
+    if per_frame:
+        identity["per_frame"] = True
     output.mkdir(parents=True, exist_ok=resume)
     with shards.writer_lock(output):
         manifest_path = output / "manifest.json"
-        previous = shards.read_json(manifest_path)["identity"] if manifest_path.exists() else {}
+        previous_manifest = shards.read_json(manifest_path) if manifest_path.exists() else None
+        previous = previous_manifest["identity"] if previous_manifest is not None else {}
         if previous and {k: v for k, v in previous.items() if k != "checkpoint_provenance"} != identity:
             raise ValueError("Evaluation restart requires identical inputs/source/checkpoints")
+        entries, rows, all_ids = [], [], set()
+        if per_frame and previous_manifest is not None:
+            entries, rows, all_ids = _resume_per_frame(output, previous_manifest, selected, records)
         seed_all(config.runtime.seed, device, config.runtime.cpu_threads)
         components = build_pusch(config, device)
         layout_id = metadata["layout_id"]
@@ -217,21 +297,42 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
                                for channel, snr in selected],
                     "tb_size": metadata["layout"]["tb_size"], "provenance": provenance,
                     "paired_observations": True, "restarted_from_beginning": resume}
+        if per_frame:
+            manifest["per_frame"] = entries
+            manifest["restarted_from_beginning"] = resume and not entries
         shards.write_json(manifest_path, manifest)
-        rows, all_ids = [], set()
         try:
-            for channel, snr in selected:
+            for index, (channel, snr) in enumerate(selected[len(entries):], start=len(entries)):
                 input_digest, observation_digest = hashlib.sha256(), hashlib.sha256()
                 batches = _point_batches(directory, grouped[channel, snr], metadata, replay_sources, components,
                                          all_ids, input_digest if rule.digest == "shard" else None)
+                frame_arrays = defaultdict(list) if per_frame else None
                 counts = _evaluate_point(batches, device, layout_id, records, receivers, rule,
-                                         input_digest, observation_digest, on_result)
+                                         input_digest, observation_digest, on_result, frame_arrays)
+                point_rows = []
                 for name, counter in counts.items():
-                    rows.append({"receiver": name, "kind": records[name]["kind"], "channel": channel, "snr_db": snr,
-                                 "input_sha256": input_digest.hexdigest(),
-                                 "observation_sha256": observation_digest.hexdigest(), **counter.to_dict(),
-                                 **wilson95(counter.block_errors, counter.total_blocks), **columns})
+                    point_rows.append({"receiver": name, "kind": records[name]["kind"], "channel": channel,
+                                       "snr_db": snr, "input_sha256": input_digest.hexdigest(),
+                                       "observation_sha256": observation_digest.hexdigest(), **counter.to_dict(),
+                                       **wilson95(counter.block_errors, counter.total_blocks), **columns})
+                if per_frame:
+                    arrays = {key: np.concatenate(parts) for key, parts in frame_arrays.items()}
+                    relative = f"per_frame/{index:06d}.npz"
+                    frames = len(arrays["frame_ids"])
+                    try:
+                        _check_frame_counts(arrays, point_rows, manifest["tb_size"], frames)
+                    except ValueError as exc:
+                        raise AssertionError(str(exc)) from exc
+                    shards.save_npz(output / relative, **arrays)
+                    entry = {"path": relative, "sha256": shards.sha256(output / relative),
+                             "channel": channel, "snr_db": snr, "frames": frames}
+                rows.extend(point_rows)
                 shards.write_json(output / "metrics.json", rows)
+                if per_frame:
+                    # Publishing the index commits the point. A crash before this can leave an uncommitted
+                    # file or metric rows, which the next attempt overwrites.
+                    entries.append(entry)
+                    shards.write_json(manifest_path, manifest)
                 location = "training dataset" if channel is None else f"{channel} {snr:g} dB"
                 print(f"Paired {location}: " + ", ".join(
                       f"{name} {counter.block_errors}/{counter.total_blocks}" for name, counter in counts.items()),

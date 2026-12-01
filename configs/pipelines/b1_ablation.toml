@@ -1,0 +1,64 @@
+# B1 ablation: channel-estimate auxiliary loss weight x depth x seed, outer stage only.
+# Phase 1 of the pre-registered plan: data sets, 12 trainings, development-set evaluation with per-frame flags.
+# The confirmation set is generated here but read only by scripts/analyze_b1_ablation.py confirm,
+# after the development-set lock. Primary comparison: last.pt after a fixed step budget.
+name = "b1_ablation"
+max_hours = 30.0
+job_max_hours = 8.0
+
+[matrix]
+arm = ['l2_g0', 'l2_g05', 'l2_g5', 'l4_g0', 'l4_g05', 'l4_g5']
+seed = [42, 43]
+
+[environments.main]
+python = ".conda/fm-receiver/bin/python"
+
+[[jobs]]
+name = "devset"
+command = ["scripts/make_dataset.py", "--testset", "{root}/configs/testsets/b1_dev.toml",
+           "--output", "{output}", "--device", "cuda:0"]
+resume_when = "manifest.json"
+smoke_args = ["--frames-per-point", "4", "--points", "awgn:4,tdl-a:6"]
+
+[[jobs]]
+name = "confirmset"
+command = ["scripts/make_dataset.py", "--testset", "{root}/configs/testsets/b1_confirm.toml",
+           "--output", "{output}", "--device", "cuda:0"]
+resume_when = "manifest.json"
+smoke_args = ["--frames-per-point", "4", "--points", "awgn:4,tdl-a:6"]
+
+[[jobs]]
+name = "train_{arm}_{seed}"
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/b1_ablation/{arm}.toml",
+           "--stage", "outer", "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_args = ["--steps", "2", "--batch-size", "2", "--microbatch", "2", "--validation-frames", "4", "--eval-interval", "2"]
+
+[[jobs]]
+name = "eval_{seed}"
+deps = ["devset", "train_l2_g0_{seed}", "train_l2_g05_{seed}", "train_l2_g5_{seed}", "train_l4_g0_{seed}", "train_l4_g05_{seed}", "train_l4_g5_{seed}"]
+command = ["scripts/evaluate.py", "--output", "{output}", "--dataset", "{job:devset}", "--device", "cuda:0",
+           "--per-frame",
+           "--receiver", "b0=b0",
+           "--receiver", "l2_g0_last=b1:checkpoint={job:train_l2_g0_{seed}}/last.pt",
+           "--receiver", "l2_g0_best=b1:checkpoint={job:train_l2_g0_{seed}}/best.pt",
+           "--receiver", "l2_g05_last=b1:checkpoint={job:train_l2_g05_{seed}}/last.pt",
+           "--receiver", "l2_g05_best=b1:checkpoint={job:train_l2_g05_{seed}}/best.pt",
+           "--receiver", "l2_g5_last=b1:checkpoint={job:train_l2_g5_{seed}}/last.pt",
+           "--receiver", "l2_g5_best=b1:checkpoint={job:train_l2_g5_{seed}}/best.pt",
+           "--receiver", "l4_g0_last=b1:checkpoint={job:train_l4_g0_{seed}}/last.pt",
+           "--receiver", "l4_g0_best=b1:checkpoint={job:train_l4_g0_{seed}}/best.pt",
+           "--receiver", "l4_g05_last=b1:checkpoint={job:train_l4_g05_{seed}}/last.pt",
+           "--receiver", "l4_g05_best=b1:checkpoint={job:train_l4_g05_{seed}}/best.pt",
+           "--receiver", "l4_g5_last=b1:checkpoint={job:train_l4_g5_{seed}}/last.pt",
+           "--receiver", "l4_g5_best=b1:checkpoint={job:train_l4_g5_{seed}}/best.pt",
+           "--column", "training_seed={seed}"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+
+[[jobs]]
+name = "report"
+deps = ["eval_42", "eval_43"]
+gpu = false
+command = ["scripts/report.py", "--output", "{output}", "{job:eval_42}", "{job:eval_43}"]
