@@ -180,6 +180,10 @@ def encoder_from_transmitter(transmitter):
     return transmitter._tb_encoder
 
 
+def demap_layers(components, llr):
+    return components.receiver.receiver._layer_demapper(llr)
+
+
 def soft_detect(components, observation, h_true=None):
     """Soft detector without BP; perfect CSI is diagnostic-only."""
     rx = components.receiver
@@ -188,7 +192,7 @@ def soft_detect(components, observation, h_true=None):
     else:
         h, err = h_true, torch.zeros((), device=observation.y.device)
     llr = rx.receiver._mimo_detector(observation.y, h, err, observation.no)
-    return rx.receiver._layer_demapper(llr), h, err
+    return demap_layers(components, llr), h, err
 
 
 class CodingAdapter(torch.nn.Module):

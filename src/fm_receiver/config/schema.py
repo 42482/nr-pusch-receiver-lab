@@ -66,6 +66,11 @@ def require_nrx_layout(layout_version, num_tx, num_rx_ant):
         raise ValueError("NRX supports v2 topologies (1,4) and (2,4), and the v1 layout")
 
 
+def require_md_layout(layout_version, num_tx, num_rx_ant):
+    if (layout_version, num_tx, num_rx_ant) not in ((2, 1, 4), (2, 2, 4)):
+        raise ValueError("MD requires layout_version=2 and topology (1,4) or (2,4)")
+
+
 @dataclass(frozen=True)
 class BaselineConfig:
     interpolation: str = "lin"
@@ -296,10 +301,21 @@ class NrxModelConfig:
 
 
 @dataclass(frozen=True)
+class MdModelConfig:
+    variant: str
+
+    def validate(self):
+        if self.variant not in ("cal", "pdp", "cnn", "pdp-init"):
+            raise ValueError("MD variant must be cal, pdp, cnn or pdp-init")
+        return self
+
+
+@dataclass(frozen=True)
 class ModelConfig:
     outer: OuterModelConfig | None = None
     inner: InnerModelConfig | None = None
     nrx: NrxModelConfig | None = None
+    md: MdModelConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -429,6 +445,8 @@ class Experiment:
     def to_dict(self):
         value = asdict(self)
         value["link"] = self.link.to_dict()
+        if self.model.md is None:
+            value["model"].pop("md")
         if self.receiver.kind != "nrx":
             value["model"].pop("nrx")
             for key in ("source", "data", "evaluation"):

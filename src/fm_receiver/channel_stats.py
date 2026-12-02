@@ -10,8 +10,12 @@ from .channels import MU_TDL_NORMALIZATION
 from .data import shards
 
 
+ROBUST_DELAY_BINS = 64
+ROBUST_MAX_DELAY_S = 4.6875e-6
+
+
 def robust_covariances(resource_grid):
-    delays = np.arange(64) * (4.6875e-6 / 64)
+    delays = np.arange(ROBUST_DELAY_BINS) * (ROBUST_MAX_DELAY_S / ROBUST_DELAY_BINS)
     carriers = np.arange(resource_grid.fft_size) * resource_grid.subcarrier_spacing
     differences = carriers[:, None] - carriers
     rf = np.exp(-2j * np.pi * differences[..., None] * delays).mean(axis=-1)

@@ -3,6 +3,7 @@
 from dataclasses import asdict, fields, replace
 from pathlib import Path
 import json
+import os
 import signal
 import time
 
@@ -11,11 +12,12 @@ from torch import nn
 
 from ..config import Experiment, StageConfig
 from ..data.schema import ReceiverResult
-from ..data.shards import sha256, writer_lock
+from ..data.shards import save_npz, sha256, writer_lock
 from ..decoders.tb import bp20_contract, decode_mapper_oracle
 from ..e2e_model import E2EModel
 from ..models.outer import OuterTransformer
 from ..models.gecct import GroupedECCT
+from ..models.md import MdReceiver, md_contract
 from ..provenance import changed_files, collect
 from ..receivers.neural import NeuralReceiverNetwork
 from ..runtime import seed_all, environment_snapshot
@@ -26,7 +28,12 @@ from .checkpoint import (atomic_save, checkpoint_model_config, checkpoint_source
                          preserve_random_state, random_state, read_checkpoint, restore_random,
                          resume_signature_matches)
 from .data import TrainingData
-from .stages import STAGES, check_training_layout
+from .stages import CHECKPOINT_NETWORKS, STAGES, check_training_layout
+
+
+# At 20 dB the AWGN-MU fixture produces logits in the hundreds. Temper only
+# its optimization logits so BCE has a representable gradient in float32.
+MD_FIXTURE_LLR_SCALE = 1. / 40
 
 
 def build_training(experiment: Experiment, device, options):
@@ -40,7 +47,12 @@ def build_training(experiment: Experiment, device, options):
     stage = STAGES[options.stage]
     outer = OuterTransformer(model.components.adapter, experiment.model.outer) if "outer" in stage.networks else None
     inner = GroupedECCT(codec, experiment.model.inner) if "inner" in stage.networks else None
-    networks = NeuralReceiverNetwork(model.components, outer, codec, inner, front=stage.front).to(device)
+    md = None
+    if "md" in stage.networks:
+        if experiment.model.md is None or experiment.model.md.variant == "pdp-init":
+            raise ValueError("MD training requires a trainable model.md")
+        md = MdReceiver(model.components, experiment.model.md)
+    networks = NeuralReceiverNetwork(model.components, outer, codec, inner, front=stage.front, md=md).to(device)
     if options.chest_loss_weight > 0:
         if outer is None or not outer.config.chest_readout or stage.front != "outer":
             raise ValueError("chest_loss_weight needs a trained outer receiver with model.outer.chest_readout = true")
@@ -48,17 +60,32 @@ def build_training(experiment: Experiment, device, options):
     return model, codec, networks
 
 
+def _backward_batch(data, networks, options, step, microbatch):
+    scale = MD_FIXTURE_LLR_SCALE if options.stage == "md" and options.overfit else 1.
+    for offset in range(0, options.batch_size, microbatch):
+        batch = data.batch(step, offset, microbatch)
+        loss, _, _, _ = networks.loss(batch, llr_scale=scale)
+        if not bool(torch.isfinite(loss)):
+            raise FloatingPointError("Nonfinite training loss")
+        (loss * microbatch / options.batch_size).backward()
+
+
+def _gradient_report(module):
+    named = [(name, p) for name, p in module.named_parameters() if p.requires_grad]
+    gradients = [torch.stack((p.grad.isfinite().all(), p.grad.ne(0).any())) if p.grad is not None else
+                 torch.zeros(2, dtype=torch.bool, device=p.device) for _, p in named]
+    flags = torch.stack(gradients).tolist()
+    return {"finite": all(finite for finite, _ in flags), "nonzero": any(nonzero for _, nonzero in flags),
+            "parameters": {name: {"present": p.grad is not None, "finite": finite, "nonzero": nonzero}
+                           for (name, p), (finite, nonzero) in zip(named, flags, strict=True)}}
+
+
 def optimizer_step(data, networks, optimizer, options, step, microbatch):
     """Retry only forward/backward OOMs; effective data/batch stays unchanged."""
     while True:
         optimizer.zero_grad(set_to_none=True)
         try:
-            for offset in range(0, options.batch_size, microbatch):
-                batch = data.batch(step, offset, microbatch)
-                loss, _, _, _ = networks.loss(batch)
-                if not bool(torch.isfinite(loss)):
-                    raise FloatingPointError("Nonfinite training loss")
-                (loss * microbatch / options.batch_size).backward()
+            _backward_batch(data, networks, options, step, microbatch)
             break
         except torch.cuda.OutOfMemoryError:
             optimizer.zero_grad(set_to_none=True)
@@ -69,6 +96,11 @@ def optimizer_step(data, networks, optimizer, options, step, microbatch):
                 microbatch -= 1
             torch.cuda.empty_cache()
             print(f"CUDA OOM: retrying unchanged effective batch with microbatch={microbatch}", flush=True)
+    if networks.md is not None:
+        report = _gradient_report(networks.md)
+        if not report["finite"] or not report["nonzero"]:
+            bad = [name for name, flags in report["parameters"].items() if not flags["finite"]]
+            raise FloatingPointError(f"MD gradients failed: missing/nonfinite={bad}, nonzero={report['nonzero']}")
     for name in ("outer", "inner"):
         module = getattr(networks, name)
         if module is not None:
@@ -88,12 +120,28 @@ def validate(data, networks, options):
     multi_user = adapter.layout_version == 2
     counts = ErrorCounts()
     total_loss = total_bce = errors = bits = total_chest = 0
+    saturated = 0
+    ce_error_sum = ce_coefficients = 0
     chest_by_channel, frames_by_channel = {"awgn": 0., "tdl_a": 0.}, {"awgn": 0, "tdl_a": 0}
     total = options.overfit_config.frames if options.overfit else options.validation_frames
     for offset in range(0, total, options.microbatch):
         size = min(options.microbatch, total - offset)
         batch = data.batch(0, offset, size, validation=True)
-        loss, bce, error, output = networks.loss(batch, decode=True, track_ues=multi_user)
+        front_output = None
+        if networks.md is not None:
+            front_output = networks.front_llr(batch.observation)
+            names = ("llr", "h_hat", "err_var")
+            flags = torch.stack([value.isfinite().all() for value in front_output]).tolist()
+            if not all(flags):
+                raise MdValidationError(dict(zip(names, flags, strict=True)))
+            if networks.md.det == "kbest":
+                saturated += int(front_output[0].abs().eq(20.).sum())
+            elif networks.md.pdp is not None and batch.h_true is not None and not options.overfit:
+                delta = front_output[1][:, 0, :, :, 0] - batch.h_true[:, 0, :, :, 0]
+                error_grid = networks.md.data_re_values(delta)
+                ce_error_sum += float(error_grid.abs().square().sum())
+                ce_coefficients += error_grid.numel()
+        loss, bce, error, output = networks.loss(batch, decode=True, track_ues=multi_user, front_output=front_output)
         counts.update(batch.labels.tb_bits, ReceiverResult(*output))
         total_loss += float(loss) * size
         total_bce += float(bce) * size
@@ -107,6 +155,12 @@ def validate(data, networks, options):
         bits += batch.labels.mapper_bits.numel()
     networks.train()
     extra = {}
+    if networks.md is not None:
+        extra.update(finite={"h_hat": True, "err_var": True, "llr": True})
+        if networks.md.det == "kbest":
+            extra.update(llr_saturation_rate=saturated / bits)
+        if ce_coefficients:
+            extra.update(channel_mse_data_re=ce_error_sum / ce_coefficients)
     if networks.chest_loss_weight > 0:
         extra = {"chest_mse": total_chest / total,
                  "chest_weighted_over_bce": networks.chest_loss_weight * total_chest / max(total_bce, 1e-30),
@@ -124,6 +178,23 @@ def validate(data, networks, options):
                              for label, counter, error in zip(labels, counts.per_ue, ue_errors, strict=True)])
     return {"loss": total_loss / total, "mapper_bce": total_bce / total,
             "mapper_ber": errors / bits, **extra, **counts.to_dict(include_frames=multi_user)}
+
+
+class MdValidationError(FloatingPointError):
+    def __init__(self, finite):
+        self.finite = finite
+        super().__init__(f"MD validation outputs must be finite: {finite}")
+
+
+@torch.no_grad()
+def _save_pdp(output, pdp):
+    path = output / "pdp.npz"
+    power = pdp.power()
+    delays = pdp.delays
+    save_npz(path, R_f=pdp.frequency_covariance().cpu().numpy(), delays_s=delays.cpu().numpy(),
+             power=power.cpu().numpy())
+    return {"path": path.name, "sha256": sha256(path), "delay_mean_s": float(power @ delays),
+            "delay_second_moment_s2": float(power @ delays.square())}
 
 
 def oracle_check(model, codec):
@@ -166,6 +237,32 @@ def _overfit_passed(metrics, options):
             for ue in metrics.get("per_ue", (metrics,))))
 
 
+def _md_fixture_passed(fixture, steps):
+    initial, final = fixture.get("initial"), fixture.get("final")
+    return all(
+        record and record["step"] == expected_step
+        and all(record["finite"].values())
+        and record["gradients"]["finite"] and record["gradients"]["nonzero"]
+        and all(ue["mapper_bit_errors"] == ue["block_errors"] == ue["crc_failures"] == 0
+                for ue in record["per_ue"])
+        for record, expected_step in ((initial, 0), (final, steps)))
+
+
+def _write_md_history(output, row):
+    """Publish the latest checkpoint's validation row once, including after recovery."""
+    path = output / "history.jsonl"
+    history = path.read_text() if path.exists() else ""
+    if history:
+        last_step = json.loads(history.splitlines()[-1])["step"]
+        if last_step > row["step"]:
+            raise ValueError("MD validation history is ahead of the checkpoint")
+        if last_step == row["step"]:
+            return
+    temporary = path.with_suffix(".jsonl.tmp")
+    temporary.write_text(history + json.dumps(row, allow_nan=False) + "\n")
+    os.replace(temporary, path)
+
+
 # Files written while a run is set up, before its step-0 checkpoint; `.tmp` marks an interrupted publish.
 # manifest.json is written first, so every other setup file implies a recorded identity.
 SETUP_FILES = {"codec_checks.json", "environment.json", "resolved_config.json", "manifest.json", "configs", "last.pt"}
@@ -201,6 +298,8 @@ def train(experiment: Experiment, device, options, output, root, resume=False,
     check_training_layout(experiment, options.stage)
     options.validate()
     init = {} if init is None else init
+    if options.stage == "md" and init:
+        raise ValueError("MD training uses built-in initialization")
     if init.keys() - {"outer", "inner"}:
         raise ValueError("Checkpoint initialization requires outer or inner network names")
     output = Path(output)
@@ -214,11 +313,13 @@ def train(experiment: Experiment, device, options, output, root, resume=False,
 def _train(experiment, device, options, output, root, resume, allow_source_change, init, config_files, artifact_root):
     stage = STAGES[options.stage]
     model, codec, networks = build_training(experiment, device, options)
+    is_md = networks.md is not None
+    md_fixture = {} if is_md and options.overfit else None
     layout_id = model.components.adapter.layout_id
     if codec is None:
         binding = {"bp_contract": bp20_contract()}
         decoder_record = binding
-        checkpoint_checks = binding
+        checkpoint_checks = binding | ({"model_kind": "md"} if is_md else {})
     else:
         binding = {"codec_layout_id": codec.layout_id}
         decoder_record = {"codec": codec.metadata()}
@@ -231,9 +332,10 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
     microbatch = options.microbatch
     option_values = asdict(options)
     stage_config = {item.name: option_values[item.name] for item in fields(StageConfig)}
-    model_config = {key: value for key, value in asdict(experiment.model).items() if key in ("outer", "inner")}
-    checkpoint_models = {key: model_config[key] for key in ("outer", "inner")
-                         if getattr(networks, key) is not None}
+    model_keys = CHECKPOINT_NETWORKS if is_md else ("outer", "inner")
+    model_config = {key: getattr(experiment.model, key) for key in model_keys}
+    model_config = {key: asdict(value) if value is not None else None for key, value in model_config.items()}
+    checkpoint_models = {key: model_config[key] for key in stage.networks}
     signature = {"label": experiment.label, "stage": options.stage,
                  "stage_config": stage_config, "model_config": model_config,
                  "seed": options.seed, "overfit": options.overfit,
@@ -241,9 +343,17 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
                  "gradient_clip": options.gradient_clip,
                  "weight_decay": options.weight_decay,
                  "config": config.to_dict()}
+    if is_md:
+        contract = md_contract(networks.md.config)
+        signature["md_contract"] = contract
+    if md_fixture is not None:
+        signature["fixture_bce_llr_scale"] = MD_FIXTURE_LLR_SCALE
+        md_fixture.update(bce_llr_scale=MD_FIXTURE_LLR_SCALE, frames=options.overfit_config.frames,
+                          target_steps=options.steps)
     resume_source_changes = []
     init_checkpoints = []
     validation_record = None
+    initial_validation = None
     recorded_signature = json.loads(json.dumps(signature, default=json_default))
     restart = None
     if resume and not (output / "last.pt").exists():
@@ -252,11 +362,20 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
         restart = _restart_record(output, recorded_signature)
         resume = False
     if resume:
-        checkpoint = load_checkpoint(output / "last.pt", device, layout_id, **checkpoint_checks)
+        manifest_path = output / "manifest.json"
+        previous = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
+        if is_md and previous.get("status") == "completed":
+            digest = previous.get("last_checkpoint_sha256")
+            if not digest:
+                raise ValueError("Completed MD run lacks a committed last.pt SHA256")
+            checkpoint, _ = read_checkpoint(output / "last.pt", device, layout_id,
+                                            **checkpoint_checks, sha256=digest)
+        else:
+            checkpoint = load_checkpoint(output / "last.pt", device, layout_id, **checkpoint_checks)
         if not resume_signature_matches(checkpoint, signature):
             raise ValueError("Resume requires identical data/optimizer configuration")
         recorded_models = checkpoint_model_config(checkpoint)
-        for key in ("outer", "inner"):
+        for key in model_keys:
             module = getattr(networks, key)
             expected = module.config if module is not None else None
             if getattr(recorded_models, key) != expected:
@@ -264,11 +383,12 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
         previous_hashes = checkpoint["source_hashes"]
         if previous_hashes != hashes and not allow_source_change:
             raise ValueError("Resume source differs; use --allow-source-change to continue")
-        manifest_path = output / "manifest.json"
-        if manifest_path.exists():
-            previous = json.loads(manifest_path.read_text())
-            init_checkpoints = previous.get("init_checkpoints", [])
-            resume_source_changes = previous.get("resume_source_changes", [])
+        init_checkpoints = previous.get("init_checkpoints", [])
+        resume_source_changes = previous.get("resume_source_changes", [])
+        if is_md:
+            initial_validation = checkpoint["initial_validation"]
+            if checkpoint["step"] > 0 and initial_validation is None:
+                raise ValueError("MD checkpoint is missing step-0 validation")
         if previous_hashes != hashes:
             resume_source_changes.append({"step": checkpoint["step"],
                                           "source_changes": changed_files(previous_hashes, hashes),
@@ -309,9 +429,8 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
     optimizer = torch.optim.AdamW(networks.parameters(), lr=options.learning_rate,
                                   weight_decay=options.weight_decay)
     if resume:
-        for key in ("outer", "inner"):
-            if getattr(networks, key) is not None:
-                getattr(networks, key).load_state_dict(checkpoint[key])
+        for key in stage.networks:
+            getattr(networks, key).load_state_dict(checkpoint[key])
         optimizer.load_state_dict(checkpoint["optimizer"])
         restore_random(checkpoint["random_state"])
         start_step, best_score, stale = checkpoint["step"], checkpoint["best_score"], checkpoint["stale"]
@@ -321,6 +440,9 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
         recorded = checkpoint.get("validation")
         if recorded is not None and recorded["step"] == start_step:
             validation_record = recorded
+        if md_fixture is not None:
+            md_fixture.update(checkpoint["md_fixture"])
+            md_fixture["target_steps"] = options.steps
     status = {"status": "running", "label": experiment.label, "stage": options.stage,
               "stage_config": stage_config, "model_config": model_config, "seed": options.seed,
               "options": option_values, "config": config.to_dict(), "source_hashes": hashes,
@@ -329,6 +451,11 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
               "resume_source_changes": resume_source_changes,
               "layout_id": layout_id, **decoder_record,
               "device": device, "formal_training": _formal_training(options), "signature": recorded_signature}
+    if is_md:
+        status.update(md_contract=contract, trainable_parameters=sum(p.numel() for p in networks.parameters()
+                                                                     if p.requires_grad))
+    if md_fixture is not None:
+        status.update(md_fixture=md_fixture, overfit_passed=False)
     # The identity is published before any other file, so a restart can always check it.
     write_json(output / "manifest.json", status)
     save_run_config(output, config_files, experiment)
@@ -344,9 +471,11 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
     if metrics is not None:
         status["validation"] = metrics
     step = start_step
-    validated_step = start_step
+    validated_step = start_step if not is_md or validation_record is not None else None
 
     def validation_due():
+        if md_fixture is not None:
+            return step in (0, options.steps)
         return step % options.eval_interval == 0 or step == options.steps
 
     def save(improved_score=None):
@@ -362,24 +491,88 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
                  "validation": validation_record if validation_record and validation_record["step"] == step else None,
                  "optimizer": optimizer.state_dict(), "random_state": random_state(),
                  "elapsed_seconds": previous_elapsed + time.monotonic() - started,
-                 "outer": networks.outer.state_dict() if networks.outer is not None else None,
-                 "inner": networks.inner.state_dict() if networks.inner is not None else None}
+                 **{key: getattr(networks, key).state_dict() if key in stage.networks else None
+                    for key in model_keys}}
+        if is_md:
+            value["md_contract"] = contract
+            value["initial_validation"] = initial_validation
+        if md_fixture is not None:
+            value["md_fixture"] = md_fixture
         if improved_score is not None:
             atomic_save(value, output / "best.pt")
             # Advance the score published in last only once best is committed.
             best_score, stale = improved_score, 0
         atomic_save(value, output / "last.pt")
 
+    def run_validation(network):
+        nonlocal microbatch
+        while True:
+            try:
+                return validate(data, network, replace(options, microbatch=microbatch))
+            except torch.cuda.OutOfMemoryError:
+                if microbatch == 1:
+                    raise
+                microbatch //= 2
+                while options.batch_size % microbatch:
+                    microbatch -= 1
+                torch.cuda.empty_cache()
+
+    def validation_row(record):
+        return {"step": record["step"],
+                "elapsed_seconds": record.get("elapsed_seconds", previous_elapsed + time.monotonic() - started),
+                **record["metrics"]}
+
+    def commit_validation():
+        nonlocal metrics, validation_record, initial_validation, validated_step, stale
+        metrics = run_validation(networks)
+        if md_fixture is not None:
+            endpoint = "initial" if step == 0 else "final"
+            record = md_fixture[endpoint] = {"step": step, "per_ue": metrics["per_ue"], "finite": metrics["finite"]}
+            networks.zero_grad(set_to_none=True)
+            try:
+                # Probe a fixed effective batch at both endpoints without changing the weights.
+                _backward_batch(data, networks, options, 0, microbatch)
+                record["gradients"] = _gradient_report(networks.md)
+            finally:
+                networks.zero_grad(set_to_none=True)
+        validation_record = {"step": step, "metrics": metrics}
+        if is_md:
+            validation_record["elapsed_seconds"] = previous_elapsed + time.monotonic() - started
+            if step == 0:
+                initial_validation = validation_record
+        score = tuple(metrics[key] for key in stage.score_metrics)
+        if best_score is None or score < tuple(best_score):
+            save(score)
+        else:
+            stale += 1
+            save()
+        validated_step = step
+        row = validation_row(validation_record)
+        if is_md:
+            _write_md_history(output, row)
+        else:
+            with (output / "history.jsonl").open("a") as stream:
+                stream.write(json.dumps(row) + "\n")
+        print(f"{options.stage} seed={options.seed} step={step}: "
+              f"loss={metrics['loss']:.6g}, mapper BER={metrics['mapper_ber']:.6g}, "
+              f"TB BLER={metrics['bler']:.6g}", flush=True)
+        status.update(step=step, validation=metrics, microbatch=microbatch)
+        write_json(output / "manifest.json", status)
+
     try:
         if not resume:
             # The first validation can fail to commit, even on a one-step run.
             save()
+        if is_md and validation_record is not None:
+            _write_md_history(output, validation_row(validation_record))
+        if is_md and step in (0, options.steps) and validation_record is None:
+            commit_validation()
         while step < options.steps:
             # A resume can start after a stop condition was committed but before the status was written.
-            if options.overfit and metrics is not None and _overfit_passed(metrics, options):
+            if options.overfit and not is_md and metrics is not None and _overfit_passed(metrics, options):
                 status["status"] = "completed"
                 break
-            if not options.overfit and stale >= options.patience:
+            if not options.overfit and not is_md and stale >= options.patience:
                 status["status"] = "early_stopped"
                 break
             if stopped or previous_elapsed + time.monotonic() - started >= options.max_hours * 3600:
@@ -389,46 +582,28 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
             microbatch = optimizer_step(data, networks, optimizer, options, step, microbatch)
             step += 1
             if validation_due():
-                while True:
-                    try:
-                        metrics = validate(data, networks, replace(options, microbatch=microbatch))
-                        break
-                    except torch.cuda.OutOfMemoryError:
-                        if microbatch == 1:
-                            raise
-                        microbatch //= 2
-                        while options.batch_size % microbatch:
-                            microbatch -= 1
-                        torch.cuda.empty_cache()
-                validation_record = {"step": step, "metrics": metrics}
-                score = tuple(metrics[key] for key in stage.score_metrics)
-                improved = best_score is None or score < tuple(best_score)
-                if improved:
-                    save(score)
-                else:
-                    stale += 1
-                    save()
-                validated_step = step
-                row = {"step": step, "elapsed_seconds": previous_elapsed + time.monotonic() - started,
-                       **metrics}
-                with (output / "history.jsonl").open("a") as stream:
-                    stream.write(json.dumps(row) + "\n")
-                print(f"{options.stage} seed={options.seed} step={step}: "
-                      f"loss={metrics['loss']:.6g}, mapper BER={metrics['mapper_ber']:.6g}, "
-                      f"TB BLER={metrics['bler']:.6g}", flush=True)
-                status.update(step=step, validation=metrics, microbatch=microbatch)
-                write_json(output / "manifest.json", status)
-                if options.overfit and _overfit_passed(metrics, options):
+                commit_validation()
+                if options.overfit and not is_md and _overfit_passed(metrics, options):
                     status["status"] = "completed"
                     break
-                if stale >= options.patience and not options.overfit:
+                if stale >= options.patience and not options.overfit and not is_md:
                     status["status"] = "early_stopped"
                     break
         else:
             status["status"] = "completed"
+        if (is_md and not options.overfit and status["status"] == "completed"
+                and networks.md.config.variant in ("pdp", "cnn")):
+            with preserve_random_state():
+                md = MdReceiver(model.components, networks.md.config, det="kbest")
+                md.load_state_dict(networks.md.state_dict())
+                migrated = NeuralReceiverNetwork(model.components, front="md", md=md)
+                status["kbest_validation"] = {"det": "kbest", "llr_scale": 1., **run_validation(migrated)}
+            if networks.md.pdp is not None:
+                status["pdp"] = _save_pdp(output, networks.md.pdp)
         save()
         if options.overfit:
-            passed = metrics is not None and _overfit_passed(metrics, options)
+            passed = (_md_fixture_passed(md_fixture, options.steps) if is_md else
+                      metrics is not None and _overfit_passed(metrics, options))
             status["overfit_passed"] = passed
             if not passed and status["status"] == "completed":
                 status["status"] = "overfit_failed"
@@ -441,6 +616,9 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
         if validated_step == step or not validation_due():
             save()
         status.update(status="failed", step=step, error=str(exc))
+        if isinstance(exc, MdValidationError) and md_fixture is not None:
+            endpoint = "initial" if step == 0 else "final"
+            md_fixture[endpoint] = {"step": step, "finite": exc.finite}
         write_json(output / "manifest.json", status)
         raise
     finally:

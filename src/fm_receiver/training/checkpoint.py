@@ -12,7 +12,7 @@ import torch
 from ..config import InnerModelConfig, ModelConfig, OuterModelConfig
 from ..config.loader import parse_model_config
 from ..provenance import changed_files, source_hashes as source_hashes
-from .stages import STAGES
+from .stages import CHECKPOINT_NETWORKS, STAGES
 
 
 def checkpoint_source_changes(checkpoint, hashes):
@@ -50,7 +50,7 @@ def preserve_random_state():
         restore_random(state)
 
 
-def load_checkpoint(path, device, layout_id, codec_id=None, *, bp_contract=None):
+def load_checkpoint(path, device, layout_id, codec_id=None, *, bp_contract=None, model_kind="outer"):
     # Only load checkpoints produced by this project from trusted experiment storage.
     value = torch.load(path, map_location=device, weights_only=False)
     if value.get("format_version") not in (1, 2):
@@ -59,33 +59,40 @@ def load_checkpoint(path, device, layout_id, codec_id=None, *, bp_contract=None)
         raise ValueError("Checkpoint resource/codec layout mismatch")
     if bp_contract is not None:
         if (value["format_version"] != 2 or value.get("bp_contract") != bp_contract
-                or "codec_layout_id" in value or value.get("model_kind") != "outer"):
-            raise ValueError("Checkpoint BP20 contract mismatch for B1 layout_version=2")
+                or "codec_layout_id" in value or value.get("model_kind") != model_kind):
+            raise ValueError(f"Checkpoint BP20 contract mismatch for layout_version=2 model_kind={model_kind}")
     elif "codec_layout_id" not in value or value["codec_layout_id"] != codec_id:
         raise ValueError("Checkpoint resource/codec layout mismatch")
     return value
 
 
-def read_checkpoint(path, device, layout_id, codec_id=None, *, bp_contract=None, sha256=None):
+def read_checkpoint(path, device, layout_id, codec_id=None, *, bp_contract=None, model_kind="outer", sha256=None):
     """Load a checkpoint and its SHA256 from the same bytes, so a recorded digest always names the loaded weights."""
     data = Path(path).read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     if sha256 is not None and digest != sha256:
         raise ValueError(f"Checkpoint changed after it was verified: {path}")
-    return load_checkpoint(io.BytesIO(data), device, layout_id, codec_id, bp_contract=bp_contract), digest
+    return load_checkpoint(io.BytesIO(data), device, layout_id, codec_id,
+                           bp_contract=bp_contract, model_kind=model_kind), digest
 
 
 def checkpoint_model_config(value):
-    present = {key for key in ("outer", "inner") if value.get(key) is not None}
+    present = {key for key in CHECKPOINT_NETWORKS if value.get(key) is not None}
     if value["format_version"] == 1:
+        if "md" in present:
+            raise ValueError("MD requires a format 2 checkpoint")
         return ModelConfig(outer=OuterModelConfig() if "outer" in present else None,
                            inner=InnerModelConfig() if "inner" in present else None)
     kind = value.get("model_kind")
     if kind not in STAGES or set(STAGES[kind].networks) != present:
         raise ValueError("Checkpoint model_kind does not match its network weights")
     config = parse_model_config(value.get("model_config"))
-    if {key for key in ("outer", "inner") if getattr(config, key) is not None} != present:
+    if {key for key in CHECKPOINT_NETWORKS if getattr(config, key) is not None} != present:
         raise ValueError("Checkpoint model_config does not match its network weights")
+    if kind == "md":
+        from ..models.md import md_contract
+        if config.md.variant == "pdp-init" or value.get("md_contract") != md_contract(config.md):
+            raise ValueError("Checkpoint MD initialization contract mismatch")
     return config
 
 

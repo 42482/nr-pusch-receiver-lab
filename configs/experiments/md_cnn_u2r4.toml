@@ -1,0 +1,40 @@
+label = "md_cnn_u2r4"
+system = "../system/pusch_4prb_mcs9_u2r4.toml"
+
+[receiver]
+kind = "md"
+
+[model.md]
+variant = "cnn"
+
+[training]
+seeds = [42, 43]
+weight_decay = 0.0
+gradient_clip = 1.0
+
+[training.overfit]
+frames = 64
+channel = "awgn"
+snr_db = 20.0
+seed_base = 100000
+max_steps = 200
+eval_interval = 200
+mapper_ber_max = 0.0
+
+[training.stages.md]
+steps = 40000
+learning_rate = 1e-3
+batch_size = 16
+microbatch = 4
+eval_interval = 250
+validation_frames = 4096
+patience = 161
+max_hours = 12.0
+
+[training.stages.md.data]
+channels = ["tdl-a"]
+channel_weights = [1.0]
+snr_db = [-8.0, 8.0]
+train_seed_base = 1000000
+seed_stride = 1000000
+validation_seed_base = 50000000

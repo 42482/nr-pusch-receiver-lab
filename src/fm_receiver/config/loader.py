@@ -8,10 +8,10 @@ from typing import get_args, get_origin
 from .profiles import validate_profile
 from .schema import (
     BaselineConfig, DMRSConfig, DataConfig, EvaluationConfig, Experiment, ExperimentDataConfig,
-    ExperimentEvaluationConfig, InnerModelConfig, LinkCheckConfig, LinkConfig, ModelConfig, NrxModelConfig,
+    ExperimentEvaluationConfig, InnerModelConfig, LinkCheckConfig, LinkConfig, MdModelConfig, ModelConfig, NrxModelConfig,
     NrxSourceConfig, OuterModelConfig, OverfitConfig, ReceiverConfig, RuntimeConfig, SamplesConfig,
     StageConfig, SystemConfig, TDLConfig, TestsetConfig, TrainingConfig, require_b1_layout, require_legacy_layout,
-    require_nrx_layout,
+    require_md_layout, require_nrx_layout,
 )
 
 DEFAULT_LINK_CHECK = Path("configs/link_checks/b0_awgn.toml")
@@ -113,10 +113,11 @@ def load_link_config(path: str | Path) -> tuple[LinkConfig, tuple[Path, ...]]:
 
 def parse_model_config(raw):
     """Parse model settings from a TOML table or checkpoint metadata."""
-    _table(raw, {"outer", "inner"}, "model")
+    _table(raw, {"outer", "inner", "md"}, "model")
     return ModelConfig(
         outer=_section(OuterModelConfig, raw["outer"]).validate() if "outer" in raw else None,
         inner=_section(InnerModelConfig, raw["inner"]).validate() if "inner" in raw else None,
+        md=_section(MdModelConfig, raw["md"]).validate() if "md" in raw else None,
     )
 
 
@@ -181,6 +182,19 @@ def load_experiment(path: str | Path, *, for_dataset_export=False) -> tuple[Expe
         if "model" in raw or "training" in raw:
             raise ValueError("b0 experiments have no model or training")
         return Experiment(label, link, receiver), (path, source)
+    if receiver.kind == "md":
+        system = link.system
+        require_md_layout(system.layout_version, system.num_tx, system.num_rx_ant)
+        model = parse_model_config(_table(raw.get("model", {}), {"md"}, "model"))
+        if model.md is None or model.md.variant == "pdp-init":
+            raise ValueError("MD training requires model.md.variant = cal, pdp or cnn")
+        training = _training(raw.get("training"), {"md"})
+        stage = training.stages["md"]
+        if stage.init or stage.chest_loss_weight:
+            raise ValueError("MD training uses built-in initialization and Mapper BCE")
+        if (training.weight_decay, training.gradient_clip) != (0., 1.):
+            raise ValueError("MD training requires weight_decay=0 and gradient_clip=1")
+        return Experiment(label, link, receiver, model, training), (path, source)
     if receiver.kind not in ("b1", "b2"):
         raise ValueError(f"Unknown receiver kind: {receiver.kind!r}")
     if receiver.kind == "b2":
@@ -188,7 +202,7 @@ def load_experiment(path: str | Path, *, for_dataset_export=False) -> tuple[Expe
                               "G-ECCT supports the 1T1R v1 layout only.")
     elif not for_dataset_export:
         require_b1_layout(link.system.layout_version, link.system.num_tx, link.system.num_rx_ant)
-    model = parse_model_config(raw.get("model", {}))
+    model = parse_model_config(_table(raw.get("model", {}), {"outer", "inner"}, "model"))
     if model.outer is None or (model.inner is not None) != (receiver.kind == "b2"):
         raise ValueError("b1 requires model.outer and b2 requires model.outer and model.inner")
     if link.system.layout_version == 2 and model.outer.chest_readout:

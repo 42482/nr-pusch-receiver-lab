@@ -3,7 +3,7 @@
 from dataclasses import dataclass, fields, replace
 
 from ..config import Experiment, OverfitConfig, StageConfig
-from ..config.schema import require_b1_layout, require_legacy_layout, require_nrx_layout
+from ..config.schema import require_b1_layout, require_legacy_layout, require_md_layout, require_nrx_layout
 
 
 @dataclass(frozen=True)
@@ -17,10 +17,13 @@ class TrainingStage:
 
 STAGES = {
     "outer": TrainingStage(("outer",), "outer", ("mapper_bce",), check_mapper_ber=True),
+    "md": TrainingStage(("md",), "md", ("mapper_bce",), check_mapper_ber=True),
     "decoder": TrainingStage(("inner",), "soft_detection", ("bler", "loss"), check_mapper_ber=False),
     "joint": TrainingStage(("outer", "inner"), "outer", ("bler", "loss"),
                            check_mapper_ber=True, required_init=("outer", "inner")),
 }
+
+CHECKPOINT_NETWORKS = ("outer", "inner", "md")
 
 
 def check_training_layout(experiment, stage):
@@ -30,6 +33,8 @@ def check_training_layout(experiment, stage):
         require_legacy_layout(version, f"{stage} training/G-ECCT", "G-ECCT supports the 1T1R v1 layout only.")
     elif stage == "outer":
         require_b1_layout(version, system.num_tx, system.num_rx_ant)
+    elif stage == "md":
+        require_md_layout(version, system.num_tx, system.num_rx_ant)
     elif stage == "nrx":
         require_nrx_layout(version, system.num_tx, system.num_rx_ant)
 
@@ -72,4 +77,10 @@ class TrainOptions(StageConfig):
             raise ValueError("Training seed must be nonnegative")
         if self.overfit and self.overfit_config.frames % self.batch_size:
             raise ValueError("Overfit effective batch size must divide the fixed frame pool")
+        if self.stage == "md":
+            if self.init or self.chest_loss_weight or (self.weight_decay, self.gradient_clip) != (0., 1.):
+                raise ValueError("MD requires built-in initialization, Mapper BCE, weight_decay=0 and gradient_clip=1")
+            fixture = self.overfit_config
+            if self.overfit and (fixture.channel, fixture.snr_db, fixture.mapper_ber_max) != ("awgn", 20., 0.):
+                raise ValueError("MD fixture requires zero Mapper BER on AWGN-MU at 20 dB")
         return self

@@ -5,9 +5,10 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 
-from ..config.schema import require_b1_layout, require_legacy_layout, require_nrx_layout
+from ..config.schema import MdModelConfig, require_b1_layout, require_legacy_layout, require_md_layout, require_nrx_layout
 from ..decoders.tb import bp20_contract
 from ..models.gecct import GroupedECCT
+from ..models.md import MdReceiver
 from ..models.outer import OuterTransformer
 from ..provenance import source_hashes
 from ..sionna_adapter import CodingAdapter
@@ -22,7 +23,7 @@ _LAYOUT_SUPPORT = {
     kind: (f"{kind}/G-ECCT", "G-ECCT supports the 1T1R v1 layout only.") for kind in ("b2", "decoder")
 }
 RECEIVER_REFERENCES = {"b0": None, "kbest": None, "ep": None, "b1": "checkpoint", "b2": "checkpoint",
-                       "decoder": "checkpoint", "nrx": "predictions", "classical": None}
+                       "decoder": "checkpoint", "nrx": "predictions", "classical": None, "md": "checkpoint"}
 
 
 def _validate_classical(ce, det, stats, stats_sha256):
@@ -38,6 +39,21 @@ def _validate_classical(ce, det, stats, stats_sha256):
         raise ValueError("Only lmmse-stats uses a statistics file")
 
 
+def _validate_md(variant, det, checkpoint, checkpoint_sha256):
+    config = MdModelConfig(variant).validate()
+    if det not in ("lmmse", "kbest"):
+        raise ValueError("MD receivers require det=lmmse or det=kbest")
+    if variant == "pdp-init":
+        if checkpoint is not None or checkpoint_sha256 is not None:
+            raise ValueError("MD-PDP-init uses a frozen initialization without a checkpoint")
+    elif not isinstance(checkpoint, (str, Path)) or not str(checkpoint).strip():
+        raise ValueError(f"MD-{variant.upper()} requires checkpoint=<path>")
+    if checkpoint_sha256 is not None and (not isinstance(checkpoint_sha256, str)
+                                          or not re.fullmatch(r"[0-9a-f]{64}", checkpoint_sha256)):
+        raise ValueError("checkpoint_sha256 must be a lowercase SHA256 digest")
+    return config
+
+
 @dataclass(frozen=True)
 class ReceiverSpec:
     name: str
@@ -48,14 +64,19 @@ class ReceiverSpec:
     det: str | None = None
     stats: str | Path | None = None
     stats_sha256: str | None = None
+    variant: str | None = None
 
     def __post_init__(self):
         if self.kind == "classical":
-            if self.reference is not None or self.checkpoint_sha256 is not None:
+            if self.reference is not None or self.checkpoint_sha256 is not None or self.variant is not None:
                 raise ValueError("Classical receivers take ce, det and optional statistics options")
             _validate_classical(self.ce, self.det, self.stats, self.stats_sha256)
-        elif any(option is not None for option in (self.ce, self.det, self.stats, self.stats_sha256)):
-            raise ValueError("CE, detector and statistics options require kind=classical")
+        elif self.kind == "md":
+            if any(option is not None for option in (self.ce, self.stats, self.stats_sha256)):
+                raise ValueError("MD receivers take variant, det and optional checkpoint options")
+            _validate_md(self.variant, self.det, self.reference, self.checkpoint_sha256)
+        elif any(option is not None for option in (self.ce, self.det, self.stats, self.stats_sha256, self.variant)):
+            raise ValueError("CE, detector, statistics and variant options require kind=classical or kind=md")
 
     @property
     def perfect_csi(self):
@@ -67,13 +88,17 @@ def parse_receiver(value):
     kind, separator, options = description.partition(":")
     if not sep or not name or not re.fullmatch(r"[\w.-]+", name) or kind not in RECEIVER_REFERENCES:
         raise ValueError(f"Expected receiver NAME=KIND[:key=value,...]: {value}")
-    if kind == "classical":
+    if kind in ("classical", "md"):
+        allowed = (("ce", "det", "stats", "stats_sha256") if kind == "classical" else
+                   ("variant", "det", "checkpoint", "checkpoint_sha256"))
         parsed = {}
         for item in options.split(","):
             key, equals, option = item.partition("=")
-            if key not in ("ce", "det", "stats", "stats_sha256") or key in parsed or not equals or not option.strip():
-                raise ValueError(f"Invalid classical receiver option: {item!r}")
+            if key not in allowed or key in parsed or not equals or not option.strip():
+                raise ValueError(f"Invalid {kind} receiver option: {item!r}")
             parsed[key] = option
+        if "checkpoint" in parsed:
+            parsed["reference"] = parsed.pop("checkpoint")
         return ReceiverSpec(name, kind, **parsed)
     key = RECEIVER_REFERENCES[kind]
     option, equals, reference = options.partition("=")
@@ -91,6 +116,8 @@ def check_receiver_layout(kind, layout_version, *, num_tx=1, num_rx_ant=1):
         require_b1_layout(layout_version, num_tx, num_rx_ant)
     if kind == "nrx":
         require_nrx_layout(layout_version, num_tx, num_rx_ant)
+    if kind == "md":
+        require_md_layout(layout_version, num_tx, num_rx_ant)
     if kind in _LAYOUT_SUPPORT:
         require_legacy_layout(layout_version, *_LAYOUT_SUPPORT[kind])
     if kind in ("kbest", "ep", "classical") and layout_version != 2:
@@ -124,7 +151,7 @@ def load_networks(checkpoint_path, components, codec, device, *, hashes=None, sh
 
 def build_receiver(kind, components, codec=None, *, checkpoint=None, device=None,
                    nrx_predictions=None, hashes=None, checkpoint_sha256=None,
-                   ce=None, det=None, stats=None, stats_sha256=None):
+                   ce=None, det=None, stats=None, stats_sha256=None, variant=None):
     """Use frame_ids, y, llr and layout_id as NRX replay arguments, plus layout and no for v2."""
     adapter = components.adapter
     check_receiver_layout(kind, adapter.layout_version, num_tx=adapter.num_tx, num_rx_ant=adapter.num_rx_ant)
@@ -134,6 +161,21 @@ def build_receiver(kind, components, codec=None, *, checkpoint=None, device=None
             raise ValueError("Classical receivers do not use neural checkpoints")
         _validate_classical(ce, det, stats, stats_sha256)
         return build_classical_receiver(components, ce, det, stats=stats, stats_sha256=stats_sha256)
+    if kind == "md":
+        config = _validate_md(variant, det, checkpoint, checkpoint_sha256)
+        source = None
+        md = MdReceiver(components, config, det=det)
+        if checkpoint is not None:
+            state, digest = read_checkpoint(checkpoint, device or adapter.encoder.device, adapter.layout_id,
+                                            bp_contract=bp20_contract(), model_kind="md", sha256=checkpoint_sha256)
+            if checkpoint_model_config(state).md != config:
+                raise ValueError("Checkpoint MD variant differs from the requested variant")
+            md.load_state_dict(state["md"])
+            if hashes is None:
+                hashes = source_hashes(Path(__file__).resolve().parents[3])
+            source = checkpoint_source_changes(state, hashes) | {"sha256": digest}
+        network = NeuralReceiverNetwork(components, front="md", md=md).eval().requires_grad_(False)
+        return NeuralReceiver(network, source)
     if kind in ("b0", "nrx", "kbest", "ep"):
         if checkpoint is not None:
             raise ValueError(f"Receiver kind {kind!r} does not use a neural checkpoint")

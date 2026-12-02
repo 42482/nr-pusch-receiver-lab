@@ -375,7 +375,7 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
                               num_tx=layout.get("num_tx", 1), num_rx_ant=layout.get("num_rx_ant", 1))
         record = records[spec.name] = {"kind": spec.kind, "reference": spec.reference}
         key = RECEIVER_REFERENCES[spec.kind]
-        if key is not None:
+        if key is not None and (spec.kind != "md" or spec.reference is not None):
             predictions = spec.kind == "nrx"
             path, actual = resolve_artifact(spec.reference, artifact_root or root, predictions=predictions)
             if spec.checkpoint_sha256 is not None and spec.checkpoint_sha256 != actual:
@@ -385,6 +385,9 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
             record.update({key: str(path), "sha256": actual})
             if predictions:
                 replay_sources[spec.name] = (path, _prediction_entries(path, dataset_sha256, metadata))
+        if spec.kind == "md":
+            record.update(variant=spec.variant, det=spec.det)
+            record.setdefault("sha256", None)
         if spec.kind == "classical":
             record.update(ce=spec.ce, det=spec.det, perfect_csi=spec.perfect_csi)
             if spec.stats is not None:
@@ -399,7 +402,7 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
     hashes = provenance["file_hashes"]
     identity = {"dataset_sha256": dataset_sha256, "device": device, "batch_size": BATCH_SIZE,
                 "receivers": {name: {key: record[key] for key in (
-                    "kind", "sha256", "ce", "det", "stats_sha256", "perfect_csi") if key in record}
+                    "kind", "sha256", "ce", "det", "stats_sha256", "perfect_csi", "variant") if key in record}
                               for name, record in records.items()},
                 "receiver_order": list(records), "evaluation": asdict(rule), "columns": columns,
                 "points": [list(point) for point in selected], "source_hashes": hashes, **layout}
@@ -438,7 +441,9 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
                                                       stats=record.get("stats"), stats_sha256=record.get("stats_sha256"))
             elif spec.kind != "nrx":
                 receivers[spec.name] = build_receiver(spec.kind, components, checkpoint=sources.get(spec.name),
-                                                      checkpoint_sha256=record.get("sha256"), device=device, hashes=hashes)
+                                                      checkpoint_sha256=record.get("sha256"), device=device, hashes=hashes,
+                                                      **({"variant": spec.variant, "det": spec.det}
+                                                         if spec.kind == "md" else {}))
         checkpoint_provenance = {name: receiver.checkpoint_provenance
                                  for name, receiver in receivers.items() if name in sources}
         if previous.get("checkpoint_provenance", checkpoint_provenance) != checkpoint_provenance:

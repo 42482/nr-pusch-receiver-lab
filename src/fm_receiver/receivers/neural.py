@@ -11,14 +11,15 @@ from .baseline import require_finite
 
 
 class NeuralReceiverNetwork(nn.Module):
-    def __init__(self, components, outer=None, codec=None, inner=None, *, front="outer"):
+    def __init__(self, components, outer=None, codec=None, inner=None, *, front="outer", md=None):
         super().__init__()
         if inner is not None:
             require_legacy_layout(components.adapter.layout_version, "B2/G-ECCT",
                                   "G-ECCT supports the 1T1R v1 layout only.")
         self.outer = outer
         self.inner = inner
-        if front not in ("outer", "soft_detection"):
+        self.md = md
+        if front not in ("outer", "soft_detection", "md") or (front == "md") != (md is not None):
             raise ValueError(f"Unknown neural receiver front end: {front!r}")
         self.front = front
         # The link owns its PHY modules and codec. Keep them out of the trainable module tree.
@@ -30,6 +31,8 @@ class NeuralReceiverNetwork(nn.Module):
 
     def front_llr(self, observation):
         """Return mapper LLR, channel estimate and estimation error variance."""
+        if self.md is not None:
+            return self.md(observation)
         with torch.no_grad():
             if self.front == "soft_detection":
                 return soft_detect(self.components, observation)
@@ -62,15 +65,16 @@ class NeuralReceiverNetwork(nn.Module):
             target = batch.h_true[:, 0, 0, 0, 0].to(chest.dtype)
         return llr, (chest - target / scale).abs().square().mean()
 
-    def loss(self, batch, decode=False, *, track_ues=False):
+    def loss(self, batch, decode=False, *, track_ues=False, front_output=None, llr_scale=1.):
         chest_mse = None
         if self.chest_loss_weight > 0:
             llr, chest_mse = self.chest_mse(batch)
             self.last_chest_mse = float(chest_mse.detach())
         else:
-            llr, _, _ = self.front_llr(batch.observation)
-        bit_loss = F.binary_cross_entropy_with_logits(llr, batch.labels.mapper_bits)
-        loss = bit_loss if self.outer is not None else llr.new_zeros(())
+            llr, _, _ = self.front_llr(batch.observation) if front_output is None else front_output
+        logits = llr if llr_scale == 1. else llr * llr_scale
+        bit_loss = F.binary_cross_entropy_with_logits(logits, batch.labels.mapper_bits)
+        loss = bit_loss if self.outer is not None or self.md is not None else llr.new_zeros(())
         if chest_mse is not None and self.training:
             # Training objective only; validation keeps loss = BCE and reports the MSE separately.
             loss = loss + self.chest_loss_weight * chest_mse
@@ -97,6 +101,9 @@ class NeuralReceiverNetwork(nn.Module):
         if not bool((observation.no > 0).all()):
             raise ValueError("Noise variance must be positive")
         llr, h, err = self.front_llr(observation)
+        if self.md is not None:
+            require_finite("MD h_hat", h)
+            require_finite("MD err_var", err)
         require_finite("neural LLR", llr)
         decoded = None
         if self.inner is not None:
