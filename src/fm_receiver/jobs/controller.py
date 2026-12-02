@@ -123,8 +123,8 @@ def _node_hashes(transport):
 
 
 def _compatible(job, report):
-    return report.get("ready") and all(report["environments"].get(env, {}).get("ready")
-                                       for env in (job.environment, *job.requires))
+    return (report.get("ready") and (not job.local_only or report.get("worker", {}).get("host") == "local")
+            and all(report["environments"].get(env, {}).get("ready") for env in (job.environment, *job.requires)))
 
 
 def _unavailable_jobs(pipeline, reports):

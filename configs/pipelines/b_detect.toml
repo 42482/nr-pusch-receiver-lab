@@ -1,0 +1,171 @@
+name = "b_detect"
+max_hours = 72.0
+job_max_hours = 12.0
+
+[matrix]
+topology = ["u1r4", "u2r4"]
+seed = [42, 43]
+
+[environments.main]
+python = ".conda/fm-receiver/bin/python"
+
+[environments.nrx]
+python = ".conda/nrx-reference/bin/python"
+path_prepend = [".conda/nrx-reference/lib/python3.10/site-packages/nvidia/cuda_nvcc/bin"]
+variables = { XLA_FLAGS = "--xla_gpu_cuda_data_dir={root}/.conda/nrx-reference/lib/python3.10/site-packages/nvidia/cuda_nvcc" }
+
+[[jobs]]
+name = "testset_{topology}"
+command = ["scripts/make_dataset.py", "--testset", "{root}/configs/testsets/b_{topology}_test.toml",
+           "--output", "{output}", "--device", "cuda:0"]
+resume_when = "manifest.json"
+smoke_args = ["--frames-per-point", "4", "--points",
+              "tdl-a:-6,tdl-a:0,tdl-a:6,tdl-a:8,tdl-a:10,tdl-c300:-6,tdl-c300:0,tdl-c300:10,double-tdl:6,double-tdl:8,double-tdl:10"]
+
+[[jobs]]
+name = "md_cal_gate_{topology}_{seed}"
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/md_cal_{topology}.toml",
+           "--stage", "md", "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}", "--overfit"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+
+[[jobs]]
+name = "md_cal_train_{topology}_{seed}"
+deps = ["md_cal_gate_{topology}_{seed}"]
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/md_cal_{topology}.toml",
+           "--stage", "md", "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_args = ["--steps", "1", "--batch-size", "4", "--microbatch", "4", "--validation-frames", "4"]
+
+[[jobs]]
+name = "md_cal_check_{topology}_{seed}"
+gpu = false
+deps = ["md_cal_train_{topology}_{seed}"]
+command = ["scripts/check_md_training.py", "--md", "{job:md_cal_train_{topology}_{seed}}",
+           "--topology", "{topology}", "--variant", "cal", "--seed", "{seed}", "--output", "{output}",
+           "--report-bce-failure"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "md_pdp_gate_{topology}_{seed}"
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/md_pdp_{topology}.toml",
+           "--stage", "md", "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}", "--overfit"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+
+[[jobs]]
+name = "md_pdp_train_{topology}_{seed}"
+deps = ["md_pdp_gate_{topology}_{seed}"]
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/md_pdp_{topology}.toml",
+           "--stage", "md", "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_args = ["--steps", "1", "--batch-size", "4", "--microbatch", "4", "--validation-frames", "4"]
+
+[[jobs]]
+name = "md_pdp_check_{topology}_{seed}"
+gpu = false
+deps = ["md_pdp_train_{topology}_{seed}"]
+command = ["scripts/check_md_training.py", "--md", "{job:md_pdp_train_{topology}_{seed}}",
+           "--topology", "{topology}", "--variant", "pdp", "--seed", "{seed}", "--output", "{output}",
+           "--report-bce-failure"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "md_cnn_gate_{topology}_{seed}"
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/md_cnn_{topology}.toml",
+           "--stage", "md", "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}", "--overfit"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+
+[[jobs]]
+name = "md_cnn_train_{topology}_{seed}"
+deps = ["md_cnn_gate_{topology}_{seed}"]
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/md_cnn_{topology}.toml",
+           "--stage", "md", "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_args = ["--steps", "1", "--batch-size", "4", "--microbatch", "4", "--validation-frames", "4"]
+
+[[jobs]]
+name = "md_cnn_check_{topology}_{seed}"
+gpu = false
+deps = ["md_cnn_train_{topology}_{seed}"]
+command = ["scripts/check_md_training.py", "--md", "{job:md_cnn_train_{topology}_{seed}}",
+           "--topology", "{topology}", "--variant", "cnn", "--seed", "{seed}", "--output", "{output}",
+           "--report-bce-failure"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "nrx_prepare_{topology}"
+gpu = false
+requires = ["nrx"]
+command = ["scripts/nrx_prepare.py", "--experiment", "{root}/configs/experiments/nrx_mu_{topology}.toml",
+           "--output", "{output}/experiment.json", "--portable"]
+
+[[jobs]]
+name = "import_m5_{topology}_{seed}"
+gpu = false
+local_only = true
+deps = ["nrx_prepare_{topology}"]
+# Set --source to the completed M5 run directory on the controller.
+command = ["scripts/import_m5_weights.py", "--source", "{root}/results/runs/mu_baseline_formal",
+           "--experiment", "{job:nrx_prepare_{topology}}/experiment.json",
+           "--topology", "{topology}", "--seed", "{seed}", "--output", "{output}"]
+
+[[jobs]]
+name = "nrx_predict_last_{topology}_{seed}"
+deps = ["import_m5_{topology}_{seed}", "testset_{topology}", "nrx_prepare_{topology}"]
+environment = "nrx"
+command = ["scripts/nrx_worker.py", "predict", "--experiment", "{job:nrx_prepare_{topology}}/experiment.json",
+           "--dataset", "{job:testset_{topology}}", "--checkpoint-dir", "{job:import_m5_{topology}_{seed}}/nrx",
+           "--checkpoint", "last", "--output", "{output}", "--seed", "{seed}"]
+
+[[jobs]]
+name = "eval_{topology}_{seed}"
+deps = ["testset_{topology}", "import_m5_{topology}_{seed}", "nrx_predict_last_{topology}_{seed}",
+        "md_cal_check_{topology}_{seed}", "md_pdp_check_{topology}_{seed}", "md_cnn_check_{topology}_{seed}"]
+command = ["scripts/evaluate.py", "--output", "{output}", "--dataset", "{job:testset_{topology}}", "--device", "cuda:0",
+           "--stop", "fixed", "--per-frame",
+           "--receiver", "ls-lmmse=classical:ce=ls,det=lmmse",
+           "--receiver", "ls-kbest=classical:ce=ls,det=kbest",
+           "--receiver", "robust-lmmse=classical:ce=lmmse-robust,det=lmmse",
+           "--receiver", "robust-kbest=classical:ce=lmmse-robust,det=kbest",
+           "--receiver", "stats-lmmse=classical:ce=lmmse-stats,det=lmmse,stats={root}/configs/channel_stats/tdl_a_100ns_3mps_{topology}.npz",
+           "--receiver", "stats-kbest=classical:ce=lmmse-stats,det=kbest,stats={root}/configs/channel_stats/tdl_a_100ns_3mps_{topology}.npz",
+           "--receiver", "genie-lmmse=classical:ce=genie,det=lmmse",
+           "--receiver", "genie-kbest=classical:ce=genie,det=kbest",
+           "--receiver", "md-cal=md:variant=cal,det=lmmse,checkpoint={job:md_cal_train_{topology}_{seed}}/last.pt",
+           "--receiver", "md-pdp-init=md:variant=pdp-init,det=lmmse",
+           "--receiver", "md-pdp=md:variant=pdp,det=lmmse,checkpoint={job:md_pdp_train_{topology}_{seed}}/last.pt",
+           "--receiver", "md-cnn=md:variant=cnn,det=lmmse,checkpoint={job:md_cnn_train_{topology}_{seed}}/last.pt",
+           "--receiver", "md-pdp-kbest=md:variant=pdp,det=kbest,checkpoint={job:md_pdp_train_{topology}_{seed}}/last.pt",
+           "--receiver", "md-cnn-kbest=md:variant=cnn,det=kbest,checkpoint={job:md_cnn_train_{topology}_{seed}}/last.pt",
+           "--receiver", "b1=b1:checkpoint={job:import_m5_{topology}_{seed}}/b1/last.pt",
+           "--receiver", "nrx=nrx:predictions={job:nrx_predict_last_{topology}_{seed}}",
+           "--column", "topology={topology}", "--column", "training_seed={seed}"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+
+[[jobs]]
+name = "analyze_{topology}"
+gpu = false
+local_only = true
+deps = ["eval_{topology}_42", "eval_{topology}_43"]
+command = ["scripts/analyze_b.py", "--topology", "{topology}", "--output", "{output}",
+           "--dataset", "{job:testset_{topology}}",
+           "--eval-42", "{job:eval_{topology}_42}", "--eval-43", "{job:eval_{topology}_43}",
+           "--md-check", "{job:md_cal_check_{topology}_42}", "--md-check", "{job:md_cal_check_{topology}_43}",
+           "--md-check", "{job:md_pdp_check_{topology}_42}", "--md-check", "{job:md_pdp_check_{topology}_43}",
+           "--md-check", "{job:md_cnn_check_{topology}_42}", "--md-check", "{job:md_cnn_check_{topology}_43}"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "report"
+gpu = false
+local_only = true
+deps = ["analyze_u1r4", "analyze_u2r4"]
+command = ["scripts/report.py", "--output", "{output}", "--wide",
+           "--analysis", "{job:analyze_u1r4}", "--analysis", "{job:analyze_u2r4}",
+           "{job:eval_u1r4_42}", "{job:eval_u1r4_43}", "{job:eval_u2r4_42}", "{job:eval_u2r4_43}"]

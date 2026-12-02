@@ -3,6 +3,8 @@
 from collections import defaultdict
 import math
 from pathlib import Path
+import re
+from shutil import copytree
 
 from .artifacts import write_csv
 from .metrics import cluster95, wilson95
@@ -123,25 +125,34 @@ def _display_ue(row):
     return f"UE {row['ue']} (port {row['port']}, RNTI {row['rnti']})"
 
 
-def _plot(output, evaluations, rate, total, y_label):
+def _plot(output, evaluations, rate, total, y_label, *, wide=False):
     import matplotlib.pyplot as plt
 
     panels = [(directory, _display_channel(channel, layout), layout,
                [row for row in rows if row["channel"] == channel])
               for directory, rows, layout in evaluations for channel in dict.fromkeys(row["channel"] for row in rows)
               if channel is not None]
-    cols = min(2, len(panels))
+    cols = min(3 if wide else 2, len(panels))
     nrows = (len(panels) + cols - 1) // cols
-    fig, axes = plt.subplots(nrows, cols, figsize=(6 * cols, 4 * nrows), sharey=True, squeeze=False)
+    fig, axes = plt.subplots(nrows, cols, figsize=((7 if wide else 6) * cols, 4 * nrows),
+                            sharey=True, squeeze=False)
+    if wide:
+        names = list(dict.fromkeys(row["receiver"] for _, rows, _ in evaluations for row in rows))
+        colors = plt.get_cmap("tab20").colors
+        styles = {name: {"color": colors[i % len(colors)], "linestyle": ("-", "--", ":", "-.")[i % 4]}
+                  for i, name in enumerate(names)}
     for axis, (directory, channel, layout, rows) in zip(axes.flat, panels):
         groups = defaultdict(list)
         for row in rows:
-            name = f"{row['receiver']} · {_display_ue(row)}" if layout else row["receiver"]
+            if wide and row.get("ue") is not None:
+                continue
+            name = f"{row['receiver']} · {_display_ue(row)}" if layout and not wide else row["receiver"]
             groups[name].append(row)
         for name, group in groups.items():
             values = sorted(group, key=lambda row: row["snr_db"])
             line, = axis.semilogy([row["snr_db"] for row in values],
-                                  [row[rate] or 1 / row[total] for row in values], "-", label=name)
+                                  [row[rate] or 1 / row[total] for row in values], label=name,
+                                  **(styles[name] if wide else {"linestyle": "-"}))
             for marker, subset in (("o", [row for row in values if row[rate]]),
                                    ("v", [row for row in values if not row[rate]])):
                 axis.scatter([row["snr_db"] for row in subset],
@@ -149,21 +160,26 @@ def _plot(output, evaluations, rate, total, y_label):
         source = f"{directory.parent.name}/{directory.name}" if directory.name == "output" else directory.name
         axis.set(title=f"{channel.upper()} · {source}", xlabel="Data-symbol Es/N0 (dB)", ylabel=y_label)
         axis.grid(True, which="both", alpha=.3)
-        axis.legend()
+        if not wide:
+            axis.legend()
     for axis in list(axes.flat)[len(panels):]:
         axis.set_visible(False)
     fig.suptitle("Downward triangles mark zero observed errors at 1/N")
-    fig.tight_layout()
+    if wide:
+        handles = [plt.Line2D([], [], label=name, **style) for name, style in styles.items()]
+        fig.legend(handles=handles, loc="lower center", ncols=min(len(handles), 8), fontsize=9)
+    fig.tight_layout(rect=(0, .06 if wide else 0, 1, 1))
     for extension in ("png", "pdf"):
         fig.savefig(output / f"{rate}_all.{extension}", dpi=180)
     plt.close(fig)
 
 
-def build_report(directories, output):
+def build_report(directories, output, *, wide=False, analyses=()):
     directories = [Path(directory) for directory in directories]
+    analyses = [Path(directory) for directory in analyses]
     if not directories:
         raise ValueError("At least one evaluation directory is required")
-    output = output_path(output, *directories)
+    output = output_path(output, *directories, *analyses)
     require_empty_output(output)
     evaluations = [(directory, *_validated_rows(directory)) for directory in directories]
     curves = [(directory, rows, layout) for directory, _, rows, layout in evaluations
@@ -173,7 +189,19 @@ def build_report(directories, output):
     if curves:
         links += " · BLER [PNG](bler_all.png) [PDF](bler_all.pdf) · BER [PNG](ber_all.png) [PDF](ber_all.pdf)"
     lines = ["# Paired receiver evaluation", "", links, ""]
-    for directory, dataset_name, rows, layout in evaluations:
+    copies = {}
+    for directory in analyses:
+        manifest = read_json(directory / "manifest.json")
+        topology = manifest.get("topology", "")
+        if (manifest.get("status") != "completed" or not isinstance(topology, str)
+                or not re.fullmatch(r"u\d+r\d+", topology)
+                or topology in copies or not (directory / "README.md").is_file()):
+            raise ValueError(f"Invalid topology analysis: {directory}")
+        copies[topology] = directory
+        lines.append(f"- [{topology} paired analysis and MD training checks](analysis/{topology}/README.md)")
+    if wide:
+        lines.extend(["", "The plots show overall curves. The combined CSV includes counts and intervals for every UE.", ""])
+    for directory, dataset_name, rows, layout in (() if wide else evaluations):
         lines += [f"## {directory}", ""]
         if layout:
             lines += ["Overall BLER intervals resample complete frames. Per-UE intervals use Wilson's method.", ""]
@@ -199,8 +227,10 @@ def build_report(directories, output):
                          f"[{row[f'{interval}_lower']:.6g}, {row[f'{interval}_upper']:.6g}] | {row['ber']:.6g} |")
         lines.append("")
     with empty_output(output):
+        for topology, directory in copies.items():
+            copytree(directory, output / "analysis" / topology)
         write_csv(output / "metrics_all.csv", [row for _, _, rows, _ in evaluations for row in rows])
         if curves:
-            _plot(output, curves, "bler", "total_blocks", "TB BLER")
-            _plot(output, curves, "ber", "total_bits", "TB BER")
+            _plot(output, curves, "bler", "total_blocks", "TB BLER", wide=wide)
+            _plot(output, curves, "ber", "total_bits", "TB BER", wide=wide)
         (output / "README.md").write_text("\n".join(lines))

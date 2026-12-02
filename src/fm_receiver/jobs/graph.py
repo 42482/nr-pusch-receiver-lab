@@ -86,6 +86,7 @@ class Job:
     requires: tuple[str, ...]
     gpu: bool
     prefer: str
+    local_only: bool
     command: tuple[str, ...]
     matrix: dict
     resume_when: str | None
@@ -160,7 +161,7 @@ def _jobs(raw, matrix, environments):
     if not isinstance(raw, list) or not raw:
         raise ValueError("Define at least one job")
     jobs = {}
-    allowed = {"name", "deps", "environment", "requires", "gpu", "prefer", "command",
+    allowed = {"name", "deps", "environment", "requires", "gpu", "prefer", "local_only", "command",
                "resume_when", "resume_args", "smoke_args", "smoke_omit", "artifacts"}
     for entry in raw:
         _table(entry, allowed, "job")
@@ -175,8 +176,10 @@ def _jobs(raw, matrix, environments):
         if {environment, *requires} - environments.keys():
             raise ValueError(f"Undefined environment for {template!r}")
         gpu, prefer = entry.get("gpu", True), entry.get("prefer", "local")
+        local_only = entry.get("local_only", False)
         command = _strings(entry.get("command"), "command")
-        if type(gpu) is not bool or prefer not in ("local", "remote") or not command or not command[0]:
+        if (type(gpu) is not bool or type(local_only) is not bool or prefer not in ("local", "remote")
+                or (local_only and prefer == "remote") or not command or not command[0]):
             raise ValueError(f"Invalid command or scheduling options for {template!r}")
         resume_args = _strings(entry.get("resume_args", []), "resume_args")
         smoke_args = _strings(entry.get("smoke_args", []), "smoke_args")
@@ -207,7 +210,7 @@ def _jobs(raw, matrix, environments):
                               _strings(entry.get("artifacts", []), "artifacts"))
             if any(not re.fullmatch(r"@[\w-]+/[\w.-]+", arg) for arg in artifacts):
                 raise ValueError(f"Artifacts must use @registry/name for {name}")
-            jobs[name] = Job(name, deps, environment, requires, gpu, prefer, command, bindings,
+            jobs[name] = Job(name, deps, environment, requires, gpu, prefer, local_only, command, bindings,
                              marker, resume_args, smoke_args, smoke_omit, artifacts)
     return jobs
 
