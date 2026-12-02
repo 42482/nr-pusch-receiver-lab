@@ -1,0 +1,13 @@
+topology,effect,channel,a,b,ue,two_repeats_detected
+u1r4,kbest_minus_b0,tdl-a,kbest,b0,,False
+u1r4,kbest_minus_b0,tdl-a,kbest,b0,0,False
+u1r4,ep_minus_b0,tdl-a,ep,b0,,False
+u1r4,ep_minus_b0,tdl-a,ep,b0,0,False
+u1r4,b1_minus_b0,tdl-a,b1,b0,,True
+u1r4,b1_minus_b0,tdl-a,b1,b0,0,True
+u1r4,nrx_minus_b0,tdl-a,nrx,b0,,True
+u1r4,nrx_minus_b0,tdl-a,nrx,b0,0,True
+u1r4,b1_minus_nrx,tdl-a,b1,nrx,,True
+u1r4,b1_minus_nrx,tdl-a,b1,nrx,0,True
+u1r4,b1_minus_kbest,tdl-a,b1,kbest,,True
+u1r4,b1_minus_kbest,tdl-a,b1,kbest,0,True
