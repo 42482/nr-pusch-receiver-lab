@@ -4,11 +4,13 @@ import torch
 from torch import nn
 
 from ..config import OuterModelConfig
+from ..config.schema import require_legacy_layout
 
 
 class OuterTransformer(nn.Module):
     def __init__(self, adapter, config: OuterModelConfig = OuterModelConfig()):
         super().__init__()
+        require_legacy_layout(adapter.layout_version, "B1", "Multi-user B1 support is planned for M4.")
         self.config = config.validate()
         rg = adapter.resource_grid
         self.layout_id = adapter.layout_id

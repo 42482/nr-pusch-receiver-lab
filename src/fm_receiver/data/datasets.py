@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from . import shards
+from ..config.schema import require_legacy_layout
 from ..e2e_model import E2EModel
 from ..evaluation.metrics import noise_totals
 from ..provenance import collect
@@ -100,6 +101,7 @@ def _write_dataset(output, model, identity, entries, batches, provenance, metada
     identity = json.loads(json.dumps(identity))
     if path.exists():
         manifest = shards.read_json(path)
+        shards.require_legacy_manifest(manifest, "Dataset restart", "Multi-user datasets are planned for M2.")
         if (manifest.get("schema_version") != shards.SCHEMA or manifest["identity"] != identity
                 or manifest["layout_id"] != adapter.layout_id):
             raise ValueError("Dataset restart identity differs")
@@ -142,6 +144,7 @@ def _write_dataset(output, model, identity, entries, batches, provenance, metada
 
 @torch.inference_mode()
 def make_testset(testset, config, output, device, root, *, points=None, diagnostic=False):
+    require_legacy_layout(config.system.layout_version, "Dataset export", "Multi-user datasets are planned for M2.")
     testset.validate()
     grid = {(channel, snr): (ci * len(testset.snr_db) + si,
                              testset.seed_base + ci * testset.channel_seed_stride + si)
@@ -187,6 +190,8 @@ def make_testset(testset, config, output, device, root, *, points=None, diagnost
 
 @torch.inference_mode()
 def export_training(experiment, stage, seed, kind, output, device, root, *, shard_frames=None, frames=None):
+    require_legacy_layout(experiment.link.system.layout_version, "Dataset export",
+                          "Multi-user datasets are planned for M2.")
     if shard_frames is None:
         shard_frames = experiment.data.shard_frames if experiment.data is not None else 1024
     if kind not in TRAINING_KINDS or shard_frames <= 0:

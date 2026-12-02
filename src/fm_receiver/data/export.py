@@ -3,12 +3,14 @@
 import numpy as np
 import torch
 from .schema import ObservationBatch
+from ..config.schema import require_legacy_layout
 from ..e2e_model import E2EModel
 from ..evaluation.artifacts import write_json
 from ..runtime import seed_all
 
 
 def export_samples(config, device, directory, log=print):
+    require_legacy_layout(config.system.layout_version, "Sample export", "Multi-user datasets are planned for M2.")
     directory.mkdir(parents=True, exist_ok=False)
     seed_all(config.samples.seed, device, config.runtime.cpu_threads)
     model = E2EModel(config, device, config.samples.seed)

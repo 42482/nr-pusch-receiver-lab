@@ -11,8 +11,13 @@ import torch
 from scipy.signal import resample_poly
 from sionna.phy.ofdm import OFDMModulator, OFDMDemodulator
 
+from ..config.schema import require_legacy_layout
 from ..data.schema import ObservationBatch
 from ..paths import data_path
+
+
+def require_legacy_waveform(layout_version):
+    require_legacy_layout(layout_version, "Hardware waveform/capture", "Multi-user X410 is outside the M2–M5 plan.")
 
 
 @dataclass(frozen=True)
@@ -25,6 +30,7 @@ class WaveformSpec:
 
     @classmethod
     def from_adapter(cls, adapter):
+        require_legacy_waveform(adapter.layout_version)
         rg = adapter.resource_grid
         return cls(adapter.layout_id, float(rg.fft_size * rg.subcarrier_spacing),
                    int(rg.fft_size), (int(rg.cyclic_prefix_length),) * int(rg.num_ofdm_symbols),
@@ -82,10 +88,10 @@ def _capture_events(events):
 
 
 def export_waveform(model, batch, directory):
-    directory = data_path(directory)
-    directory.mkdir(parents=True, exist_ok=False)
     adapter = model.components.adapter
     spec = WaveformSpec.from_adapter(adapter).validate()
+    directory = data_path(directory)
+    directory.mkdir(parents=True, exist_ok=False)
     if len(set(spec.cp_samples)) != 1:
         raise ValueError("Current software modulator uses a constant CP")
     mod = OFDMModulator(spec.cp_samples[0], precision="single", device=model.device)
@@ -140,6 +146,7 @@ def load_observations(path, expected_spec, device="cpu"):
         if file.attrs["schema_version"] != 1:
             raise ValueError("Unsupported capture schema")
         stored = json.loads(file.attrs["waveform_spec"])
+        require_legacy_waveform(stored.pop("layout_version", 1))
         stored["cp_samples"] = tuple(stored["cp_samples"])
         if WaveformSpec(**stored) != expected_spec:
             raise ValueError("Capture waveform/layout differs from receiver")

@@ -4,6 +4,8 @@ import math
 import torch
 from sionna.phy.channel import AWGN
 
+from .config.schema import require_legacy_layout
+
 
 def esn0_to_no(snr_db: float) -> float:
     if not math.isfinite(snr_db):
@@ -16,6 +18,8 @@ def esn0_to_no(snr_db: float) -> float:
 
 class SoftwareChannel:
     def __init__(self, device: str, resource_grid=None, config=None):
+        require_legacy_layout(getattr(resource_grid, "layout_version", 1), "AWGN/TDL software channel",
+                              "Multi-user channel support is planned for M2.")
         self.device = device
         self.awgn = AWGN(precision="single", device=device)
         self.resource_grid, self.config = resource_grid, config

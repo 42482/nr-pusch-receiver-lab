@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .artifacts import write_csv
 from .metrics import wilson95
-from ..data.shards import empty_output, read_json
+from ..data.shards import empty_output, read_json, require_legacy_manifest
 from ..paths import output_path, require_empty_output
 
 
@@ -30,6 +30,7 @@ def _validated_rows(directory):
     if (not isinstance(manifest, dict) or manifest.get("status") != "completed"
             or manifest.get("paired_observations") is not True):
         raise ValueError(f"Evaluation is incomplete: {directory}")
+    require_legacy_manifest(manifest, "Evaluation report", "Multi-user reporting is planned for M3.")
     dataset_name = manifest.get("dataset_name", directory.name)
     if not isinstance(dataset_name, str) or not dataset_name.strip():
         raise ValueError("Expected a dataset name")

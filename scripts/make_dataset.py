@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from fm_receiver.config import load_experiment, load_testset
+from fm_receiver.config.schema import require_legacy_layout
 from fm_receiver.paths import data_path
 from fm_receiver.runtime import prepare_cache, resolve_device
 
@@ -34,6 +35,7 @@ def main():
             if any(value is not None for value in (args.stage, args.seed, args.kind, args.frames)):
                 parser.error("--stage, --seed, --kind and --frames are for training exports")
             testset, config, _ = load_testset(args.testset)
+            require_legacy_layout(config.system.layout_version, "Dataset export", "Multi-user datasets are planned for M2.")
             if args.frames_per_point is not None:
                 testset = replace(testset, frames_per_point=args.frames_per_point)
             make_testset(testset, config, output, resolve_device(args.device or config.runtime.device),
@@ -45,6 +47,8 @@ def main():
             if any(value is None for value in (args.stage, args.seed, args.kind)):
                 parser.error("--experiment requires --stage, --seed and --kind")
             experiment, _ = load_experiment(args.experiment)
+            require_legacy_layout(experiment.link.system.layout_version, "Dataset export",
+                                  "Multi-user datasets are planned for M2.")
             export_training(experiment, args.stage, args.seed, args.kind, output,
                             resolve_device(args.device or experiment.link.runtime.device), root, frames=args.frames)
     except (ValueError, OSError) as exc:

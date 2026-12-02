@@ -4,11 +4,14 @@ This adapter captures the *actual* Mapper input, including rate matching,
 interleaving and scrambling. It does not infer labels from received symbols.
 """
 
+from dataclasses import asdict
 import hashlib
 import importlib.metadata
 import json
 import numpy as np
 import torch
+
+from .config.schema import require_legacy_layout
 
 
 def require_sionna_version():
@@ -33,7 +36,11 @@ def scalar(value):
 
 
 class PuschAdapter:
-    def __init__(self, transmitter, pusch_config):
+    layout_version = 1
+    num_tx = 1
+    num_rx_ant = 1
+
+    def __init__(self, transmitter, pusch_config, *, system=None, ue_table=()):
         require_sionna_version()
         self.transmitter = transmitter
         self.pusch_config = pusch_config
@@ -42,6 +49,9 @@ class PuschAdapter:
         self.layer_mapper = transmitter._layer_mapper
         self.resource_grid = transmitter.resource_grid
         self.type_grid = self.resource_grid.build_type_grid().detach().cpu()
+        if system is not None and system.layout_version == 2:
+            self._init_v2(system, ue_table)
+            return
         if self.type_grid.shape[:2] != (1, 1):
             raise ValueError("The first-round mapping adapter supports one user and one layer")
         self.data_re_indices = torch.nonzero(self.type_grid[0, 0] == 0, as_tuple=False)
@@ -55,7 +65,45 @@ class PuschAdapter:
         digest.update(json.dumps(identity, sort_keys=True, default=scalar).encode())
         self.layout_id = digest.hexdigest()[:16]
 
+    def _init_v2(self, system, ue_table):
+        self.layout_version = system.layout_version
+        self.num_tx, self.num_rx_ant = system.num_tx, system.num_rx_ant
+        self.ue_table = ue_table
+        rg = self.resource_grid
+        # Consumers that accept just a Sionna component still need to distinguish v2 1T1R.
+        rg.layout_version = self.encoder.layout_version = self.layout_version
+        if self.type_grid.shape != (self.num_tx, 1, 14, 48):
+            raise RuntimeError("Unexpected layout_version=2 resource grid shape")
+        self.data_mask = self.type_grid[:, 0] == 0
+        self.data_re_indices = torch.stack([mask.nonzero() for mask in self.data_mask])
+        if self.data_re_indices.shape != (self.num_tx, 624, 2) or (
+                self.encoder.k, self.encoder.n) != (848, 1248):
+            raise RuntimeError("Unexpected layout_version=2 PUSCH allocation")
+
+        identity = {
+            "layout_version": self.layout_version, "num_tx": self.num_tx, "num_rx_ant": self.num_rx_ant,
+            "num_tx_ant": system.num_tx_ant, "num_layers": system.num_layers,
+            "ue_table": [asdict(ue) for ue in ue_table],
+            "grid": {"fft_size": int(rg.fft_size), "num_ofdm_symbols": int(rg.num_ofdm_symbols),
+                     "subcarrier_spacing_hz": int(rg.subcarrier_spacing),
+                     "cyclic_prefix_samples": int(rg.cyclic_prefix_length),
+                     "slot_number": system.slot_number, "frame_number": system.frame_number,
+                     "n_cell_id": system.n_cell_id, "mcs_table": system.mcs_table, "mcs_index": system.mcs_index,
+                     "tb_size": int(self.encoder.k), "coded_bits": int(self.encoder.n)},
+        }
+        # Sorted compact JSON (UTF-8), then little-endian arrays in C order:
+        # type[UE, layer, symbol, subcarrier], pilots[UE, layer, pilot],
+        # data[UE, RE, (symbol, subcarrier)].
+        digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        for tensor, dtype in ((self.type_grid, "<i4"), (rg.pilot_pattern.pilots, "<c8"),
+                              (self.data_re_indices, "<i8")):
+            digest.update(np.asarray(tensor.detach().cpu().numpy(), dtype=dtype).tobytes(order="C"))
+        self.layout_id = digest.hexdigest()[:16]
+
     def transmit(self, tb_bits):
+        if self.layout_version == 2 and (tb_bits.ndim != 3 or
+                                         tb_bits.shape[1:] != (self.num_tx, self.encoder.k)):
+            raise ValueError(f"Expected TB bits [B,{self.num_tx},{self.encoder.k}]")
         captured = []
 
         def capture_mapper_input(module, args):
@@ -69,12 +117,27 @@ class PuschAdapter:
         if len(captured) != 1:
             raise RuntimeError("The Sionna Mapper capture contract changed")
         c = captured[0]
+        if self.layout_version == 2:
+            batch_size = len(tb_bits)
+            if x.shape != (batch_size, *self.type_grid.shape) or c.shape != (
+                    batch_size, self.num_tx, self.encoder.n):
+                raise RuntimeError("Unexpected layout_version=2 TX grid or Mapper bit shape")
+            return x, c
         expected = 2 * len(self.data_re_indices)
         if c.shape[-1] != expected:
             raise RuntimeError(f"Expected {expected} QPSK mapping bits, got {c.shape[-1]}")
         return x, c
 
     def validate_mapping(self, mapper_bits, tx_grid):
+        if self.layout_version == 2:
+            if tx_grid.shape != (len(mapper_bits), *self.type_grid.shape) or mapper_bits.shape != (
+                    len(tx_grid), self.num_tx, self.encoder.n):
+                raise ValueError("TX grid and Mapper bits must have the configured UE axes")
+            indices = (self.data_re_indices[..., 0] * self.resource_grid.fft_size
+                       + self.data_re_indices[..., 1]).to(tx_grid.device)
+            grid_symbols = tx_grid[:, :, 0].flatten(-2).gather(-1, indices.expand(len(tx_grid), -1, -1))
+            torch.testing.assert_close(self.mapper(mapper_bits), grid_symbols, rtol=1e-5, atol=1e-6)
+            return True
         symbols = self.mapper(mapper_bits)
         flat_indices = (self.data_re_indices[:, 0] * self.resource_grid.fft_size
                         + self.data_re_indices[:, 1]).to(tx_grid.device)
@@ -85,7 +148,7 @@ class PuschAdapter:
     def metadata(self):
         pc, rg, enc = self.pusch_config, self.resource_grid, self.encoder
         ldpc = enc.ldpc_encoder
-        return {
+        value = {
             "tb_size": int(enc.k), "num_coded_bits": int(enc.n),
             "target_coderate": scalar(pc.tb.target_coderate),
             "effective_information_coderate": int(enc.k) / int(enc.n),
@@ -106,6 +169,10 @@ class PuschAdapter:
             "scrambler_enabled": True,
             "hardware_parameters_frozen": False,
         }
+        if self.layout_version == 2:
+            value.update(layout_version=self.layout_version, num_tx=self.num_tx, num_rx_ant=self.num_rx_ant,
+                         ue_table=[asdict(ue) for ue in self.ue_table], num_data_re=self.data_re_indices.shape[1])
+        return value
 
 
 def encoder_from_transmitter(transmitter):
@@ -133,6 +200,10 @@ class CodingAdapter(torch.nn.Module):
     def __init__(self, encoder, tb_decoder):
         super().__init__()
         require_sionna_version()
+        require_legacy_layout(getattr(encoder, "layout_version", 1), "CodingAdapter/G-ECCT",
+                              "G-ECCT supports the 1T1R v1 layout only.")
+        if encoder.num_tx != 1:
+            raise ValueError("CodingAdapter/G-ECCT requires a single UE")
         self.encoder = encoder
         self.tb_decoder = tb_decoder
         ld = encoder.ldpc_encoder

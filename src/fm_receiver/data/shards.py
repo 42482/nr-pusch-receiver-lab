@@ -10,9 +10,11 @@ import tempfile
 
 import numpy as np
 
+from ..config.schema import require_legacy_layout
 from ..paths import require_empty_output
 
 SCHEMA = 1
+_MU_SUPPORT = "Multi-user datasets and shards are planned for M2."
 
 
 def read_json(path):
@@ -102,6 +104,7 @@ def _dimension(layout, field):
 
 
 def observations(path, layout, layout_id=None):
+    require_legacy_layout(layout.get("layout_version", 1), "Observation shards", _MU_SUPPORT)
     value = load_npz(path, fields={"frame_ids", "layout_id", "y", "no"},
                      field_error="Observation shards contain only frame IDs, layout, Y and noise")
     ids, y, no = value["frame_ids"], value["y"], value["no"]
@@ -120,6 +123,7 @@ def observations(path, layout, layout_id=None):
 
 
 def labels(path, ids, layout):
+    require_legacy_layout(layout.get("layout_version", 1), "Label shards", _MU_SUPPORT)
     value = load_npz(path, fields={"frame_ids", "tb_bits", "mapper_bits"}, field_error="Unexpected label fields")
     if value["frame_ids"].dtype != np.int64 or not np.array_equal(value["frame_ids"], ids):
         raise ValueError("Labels and observations have different frame IDs")
@@ -132,6 +136,8 @@ def labels(path, ids, layout):
 
 
 def predictions(path, ids, layout, layout_id):
+    require_legacy_layout(layout.get("layout_version", 1), "Prediction shards",
+                          "Multi-user prediction replay is planned for M5.")
     value = load_npz(path, fields={"frame_ids", "layout_id", "llr"}, field_error="Unexpected prediction fields")
     if (value["frame_ids"].dtype != np.int64 or not np.array_equal(value["frame_ids"], ids)
             or value["layout_id"].ndim or value["layout_id"].item() != layout_id):
@@ -143,8 +149,15 @@ def predictions(path, ids, layout, layout_id):
     return value
 
 
-def read_manifest(path):
+def require_legacy_manifest(manifest, consumer, support):
+    system = manifest.get("system_config", {}).get("system", {})
+    for section in (system, manifest.get("layout", {}), manifest):
+        require_legacy_layout(section.get("layout_version", 1), consumer, support)
+
+
+def read_manifest(path, *, consumer="Dataset shards", support=_MU_SUPPORT):
     manifest = read_json(Path(path) / "manifest.json")
+    require_legacy_manifest(manifest, consumer, support)
     if manifest.get("schema_version") != SCHEMA or manifest.get("status") != "completed":
         raise ValueError(f"Incomplete/unsupported dataset: {path}")
     sizes = [entry["frames"] for entry in manifest["shards"]]
@@ -156,6 +169,7 @@ def read_manifest(path):
 
 
 def read_shard(path, manifest, shard, with_labels=False):
+    require_legacy_manifest(manifest, "Dataset shards", _MU_SUPPORT)
     p = verify_file(path, shard["observations"], shard["observation_sha256"])
     obs = observations(p, manifest["layout"], manifest["layout_id"])
     if len(obs["frame_ids"]) != shard["frames"]:

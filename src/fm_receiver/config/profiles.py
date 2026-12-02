@@ -9,6 +9,8 @@ def validate_profile(config: LinkConfig):
     if config.profile != "round1":
         raise ValueError(f"Unknown system profile: {config.profile!r}")
     s, r = config.system, config.baseline
+    if s.layout_version != 1:
+        raise ValueError("round1 requires layout_version=1")
     if (s.mcs_table, s.mcs_index, s.n_size_bwp) != (1, 9, 4):
         raise ValueError("round1 requires MCS table 1, index 9 and 4 PRB")
     if config.dmrs != DMRSConfig():

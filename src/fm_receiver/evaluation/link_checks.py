@@ -10,12 +10,14 @@ from sionna.phy.ofdm import OFDMModulator, OFDMDemodulator
 from .artifacts import plot_awgn, write_json
 from .metrics import ErrorCounts
 from ..channels import esn0_to_no
+from ..config.schema import require_legacy_layout
 from ..data.schema import ObservationBatch, ReceiverResult
 from ..e2e_model import E2EModel
 from ..runtime import seed_all
 
 
 def hello_world(config, device):
+    require_legacy_layout(config.system.layout_version, "Link checks", "Multi-user evaluation is planned for M3.")
     seed_all(config.runtime.seed, device, config.runtime.cpu_threads)
     pc = PUSCHConfig()
     tx = PUSCHTransmitter(pc, device=device)
@@ -37,6 +39,8 @@ def compare_default(model, batch, result):
 
 
 def ofdm_loopback(model, batch):
+    require_legacy_layout(model.components.adapter.layout_version, "OFDM loopback",
+                          "Multi-user channel and link checks are planned for M2 and M3.")
     rg = model.components.adapter.resource_grid
     mod = OFDMModulator(rg.cyclic_prefix_length, precision="single", device=model.device)
     demod = OFDMDemodulator(rg.fft_size, l_min=0, cyclic_prefix_length=rg.cyclic_prefix_length,
@@ -93,6 +97,7 @@ def _save_rows(run, rows):
 
 
 def evaluate(config, device, run, scenario="all"):
+    require_legacy_layout(config.system.layout_version, "Link checks", "Multi-user evaluation is planned for M3.")
     rows, checks = [], {}
     if scenario in ("all", "hello"):
         result = hello_world(config, device)

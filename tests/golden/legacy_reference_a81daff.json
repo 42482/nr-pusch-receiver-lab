@@ -1,0 +1,27 @@
+{
+ "awgn": {
+  "h_hat": "5b138fe2c8ee2c58",
+  "llr": "5c646ba1312c96d2",
+  "obs": "b1f66ada197ec26d",
+  "tb": "1540bca0a3b5522d",
+  "tb_errors": 7,
+  "tx": "e442ac37db72048d"
+ },
+ "layout_id": "7debf768f112b1e1",
+ "passthrough": {
+  "h_hat": "dfb1c0add26af04b",
+  "llr": "a88a08c33cb4b85c",
+  "obs": "9d1a505818d15644",
+  "tb": "41ab28fae2c79668",
+  "tb_errors": 0,
+  "tx": "f0391992608b60f8"
+ },
+ "tdl-a": {
+  "h_hat": "4c8cd9e9df8612c4",
+  "llr": "c457c80930849178",
+  "obs": "240700fabfe6d31f",
+  "tb": "bc437de1249d87a5",
+  "tb_errors": 0,
+  "tx": "d64cb736075846dd"
+ }
+}

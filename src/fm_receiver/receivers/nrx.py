@@ -2,11 +2,14 @@
 
 import numpy as np
 import torch
+from fm_receiver.config.schema import require_legacy_layout
 from fm_receiver.data.schema import ReceiverResult
 
 
 class NrxReplayReceiver:
     def __init__(self, components, frame_ids, y, llr, layout_id):
+        require_legacy_layout(getattr(components.adapter, "layout_version", 1), "NRX replay",
+                              "Multi-user NRX support is planned for M5.")
         self.components, self.layout_id = components, layout_id
         self.ids = np.asarray(frame_ids)
         self.y, self.llr = np.asarray(y), np.asarray(llr)

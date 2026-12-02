@@ -3,6 +3,7 @@
 from dataclasses import dataclass, fields, replace
 
 from ..config import Experiment, OverfitConfig, StageConfig
+from ..config.schema import require_legacy_layout
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,16 @@ STAGES = {
 }
 
 
+def require_legacy_training(experiment, stage):
+    version = experiment.link.system.layout_version
+    if stage in ("decoder", "joint"):
+        require_legacy_layout(version, f"{stage} training/G-ECCT", "G-ECCT supports the 1T1R v1 layout only.")
+    elif stage == "outer":
+        require_legacy_layout(version, "B1 training", "Multi-user B1 support is planned for M4.")
+    elif stage == "nrx":
+        require_legacy_layout(version, "NRX training", "Multi-user NRX support is planned for M5.")
+
+
 @dataclass(frozen=True, kw_only=True)
 class TrainOptions(StageConfig):
     stage: str
@@ -35,6 +46,7 @@ class TrainOptions(StageConfig):
     @classmethod
     def from_experiment(cls, experiment: Experiment, stage: str, seed: int, *,
                         overfit=False, **overrides):
+        require_legacy_training(experiment, stage)
         training = experiment.training
         if training is None or stage not in training.stages:
             raise ValueError(f"Experiment {experiment.label!r} has no stage {stage!r}")

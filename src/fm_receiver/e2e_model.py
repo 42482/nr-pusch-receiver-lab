@@ -4,11 +4,14 @@ import torch
 from .builders import build_pusch
 from .channels import SoftwareChannel
 from .config import LinkConfig
+from .config.schema import require_legacy_layout
 from .data.schema import ObservationBatch, SimulatedBatch, TxLabels
 
 
 class E2EModel:
     def __init__(self, config: LinkConfig, device: str, seed: int):
+        require_legacy_layout(config.system.layout_version, "AWGN/TDL software link",
+                              "Multi-user channel support is planned for M2.")
         self.config, self.device = config, device
         self.components = build_pusch(config, device)
         self.channel = SoftwareChannel(device, self.components.adapter.resource_grid, config.tdl)

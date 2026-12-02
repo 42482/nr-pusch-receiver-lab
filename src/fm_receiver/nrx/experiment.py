@@ -5,7 +5,8 @@ import json
 from pathlib import Path
 
 from .. import provenance
-from ..data.shards import fingerprint
+from ..config.schema import require_legacy_layout
+from ..data.shards import fingerprint, require_legacy_manifest
 
 
 def _implementation(record):
@@ -18,6 +19,8 @@ def resolve_native_experiment(experiment, root, upstream):
     """Build a JSON-ready descriptor from an NRX experiment and prepared sources."""
     if experiment.receiver.kind != "nrx":
         raise ValueError("The native worker requires an NRX experiment")
+    require_legacy_layout(experiment.link.system.layout_version, "NRX",
+                          "Multi-user NRX support is planned for M5.")
     model = {"name": "NRX-matched", **asdict(experiment.model.nrx)}
     training = experiment.training
     stage, overfit = training.stages["nrx"], training.overfit
@@ -42,6 +45,7 @@ def resolve_native_experiment(experiment, root, upstream):
 
 
 def experiment_fingerprint(experiment):
+    require_legacy_manifest(experiment, "NRX experiment", "Multi-user NRX support is planned for M5.")
     source = experiment["sources"]
     if "legacy" in experiment:
         # The 11-25 checkpoints include the original implementation in their identity.

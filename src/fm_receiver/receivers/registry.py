@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from pathlib import Path
 
+from ..config.schema import require_legacy_layout
 from ..models.gecct import GroupedECCT
 from ..models.outer import OuterTransformer
 from ..provenance import source_hashes
@@ -17,6 +18,8 @@ _NEURAL_STAGES = {"b1": "outer", "b2": "joint", "decoder": "decoder"}
 
 
 def load_networks(checkpoint_path, components, codec, device, *, hashes=None, sha256=None):
+    require_legacy_layout(components.adapter.layout_version, "Neural checkpoints",
+                          "Multi-user B1 support is planned for M4. G-ECCT supports 1T1R v1 only.")
     # sha256: the digest an evaluation recorded; the loaded bytes must still match it.
     value, _ = read_checkpoint(checkpoint_path, device, components.adapter.layout_id, codec.layout_id, sha256=sha256)
     config = checkpoint_model_config(value)
@@ -44,6 +47,7 @@ def build_receiver(kind, components, codec=None, *, checkpoint=None, device=None
             raise ValueError(f"Receiver kind {kind!r} does not use a neural checkpoint")
         if kind == "b0":
             return components.receiver
+        require_legacy_layout(components.adapter.layout_version, "NRX", "Multi-user NRX support is planned for M5.")
         if nrx_predictions is None:
             raise ValueError("NRX replay requires predictions")
         if isinstance(nrx_predictions, Mapping):
@@ -51,6 +55,11 @@ def build_receiver(kind, components, codec=None, *, checkpoint=None, device=None
         return NrxReplayReceiver(components, *nrx_predictions)
     if kind not in _NEURAL_STAGES:
         raise ValueError(f"Unknown receiver kind: {kind!r}")
+    if kind == "b1":
+        require_legacy_layout(components.adapter.layout_version, "B1", "Multi-user B1 support is planned for M4.")
+    else:
+        require_legacy_layout(components.adapter.layout_version, f"{kind}/G-ECCT",
+                              "G-ECCT supports the 1T1R v1 layout only.")
     if checkpoint is None:
         raise ValueError(f"Receiver kind {kind!r} requires a checkpoint")
     if codec is None:

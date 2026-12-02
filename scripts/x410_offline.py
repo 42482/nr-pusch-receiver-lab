@@ -14,16 +14,17 @@ def main():
     prepare_cache(root)
     from fm_receiver.config import DEFAULT_LINK_CHECK, load_link_config
     from fm_receiver.e2e_model import E2EModel
-    from fm_receiver.hardware.capture import export_waveform, write_capture, load_observations
+    from fm_receiver.hardware.capture import export_waveform, write_capture, load_observations, require_legacy_waveform
     from fm_receiver.evaluation.artifacts import save_run_config, write_json
     from fm_receiver.paths import data_path
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--config", type=Path, default=root / DEFAULT_LINK_CHECK)
     args = parser.parse_args()
+    config, config_files = load_link_config(args.config)
+    require_legacy_waveform(config.system.layout_version)
     out = data_path(args.output)
     out.mkdir(parents=True, exist_ok=False)
-    config, config_files = load_link_config(args.config)
     config = replace(config, runtime=replace(config.runtime, device="cpu", seed=44))
     save_run_config(out, config_files, config)
     seed_all(config.runtime.seed, "cpu", config.runtime.cpu_threads)

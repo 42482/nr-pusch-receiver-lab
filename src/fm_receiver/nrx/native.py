@@ -15,8 +15,8 @@ import time
 from types import SimpleNamespace
 import numpy as np
 
-from ..data.shards import (Reader, dataset, empty_output, load_npz, read_json, read_manifest, save_npz, sha256,
-                           verify_file, write_json, writer_lock)
+from ..data.shards import (Reader, dataset, empty_output, load_npz, read_json, read_manifest,
+                           require_legacy_manifest, save_npz, sha256, verify_file, write_json, writer_lock)
 from ..paths import output_path, require_empty_output
 from ..provenance import changed_files
 from .environment import validate
@@ -57,6 +57,8 @@ def configure(root, seed, device):
 
 class Frontend:
     def __init__(self, experiment, metadata, grid, tf):
+        for manifest in (experiment, metadata):
+            require_legacy_manifest(manifest, "Native NRX", "Multi-user NRX support is planned for M5.")
         self.tf = tf
         from sionna.nr import PUSCHConfig, PUSCHTransmitter, PUSCHLSChannelEstimator
         from sionna.mimo import StreamManagement
@@ -502,12 +504,13 @@ def main(root):
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     experiment = read_json(args.experiment)
+    require_legacy_manifest(experiment, "Native NRX", "Multi-user NRX support is planned for M5.")
+    metadata = read_manifest(args.dataset, consumer="Native NRX", support="Multi-user NRX support is planned for M5.")
     source = Path(experiment["sources"]["upstream"])
     if not source.is_absolute():
         experiment["sources"]["upstream"] = str(args.experiment.resolve().parent / source)
     implementation = implementation_record(root, experiment)
     tf = configure(root, args.seed, args.device)
-    metadata = read_manifest(args.dataset)
     layout_path = verify_file(args.dataset, metadata["layout_file"], metadata["layout_sha256"])
     frontend = Frontend(experiment, metadata, load_npz(layout_path), tf)
     if args.action in ("probe", "train"):

@@ -1,6 +1,6 @@
 """Typed configuration independent of the PHY and ML frameworks."""
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import math
 
 
@@ -24,6 +24,8 @@ class SystemConfig:
     n_rnti: int = 1
     slot_number: int = 0
     frame_number: int = 0
+    layout_version: int = 1
+    n_rntis: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,21 @@ class DMRSConfig:
     port: int = 0
     num_cdm_groups_without_data: int = 2
     n_scid: int = 0
+    ports: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class UeConfig:
+    port: int
+    n_rnti: int
+    tb_n_id: int
+    dmrs_n_id: tuple[int, int]
+    n_scid: int
+
+
+def require_legacy_layout(layout_version, consumer, support):
+    if layout_version != 1:
+        raise ValueError(f"{consumer} requires layout_version=1. {support}")
 
 
 @dataclass(frozen=True)
@@ -96,8 +113,15 @@ class LinkConfig:
 
     def validate(self):
         s, d, r, e = self.system, self.dmrs, self.baseline, self.link_check
-        if (s.num_tx, s.num_layers, s.num_tx_ant, s.num_rx_ant) != (1, 1, 1, 1):
-            raise ValueError("The link supports one user, one layer and 1Tx/1Rx only")
+        if type(s.layout_version) is not int or s.layout_version not in (1, 2):
+            raise ValueError("system.layout_version must be 1 or 2")
+        if s.layout_version == 1:
+            if s.n_rntis != () or d.ports != ():
+                raise ValueError("system.n_rntis and dmrs.ports require layout_version=2")
+            if (s.num_tx, s.num_layers, s.num_tx_ant, s.num_rx_ant) != (1, 1, 1, 1):
+                raise ValueError("The link supports one user, one layer and 1Tx/1Rx only")
+        else:
+            self._validate_v2()
         if s.cyclic_prefix != "normal" or s.num_ofdm_symbols != 14:
             raise ValueError("The link requires normal CP and 14 symbols")
         if s.precoding != "non-codebook":
@@ -146,8 +170,40 @@ class LinkConfig:
             raise ValueError("Invalid channel speed or unsupported TDL specification")
         return self
 
+    def _validate_v2(self):
+        s, d = self.system, self.dmrs
+        dimensions = (s.num_tx, s.num_rx_ant, s.num_layers, s.num_tx_ant)
+        if (any(type(value) is not int for value in dimensions)
+                or s.num_tx not in (1, 2) or s.num_rx_ant not in (1, 2, 4)
+                or (s.num_layers, s.num_tx_ant) != (1, 1)):
+            raise ValueError("layout_version=2 supports U in {1, 2}, R in {1, 2, 4}, and one antenna and layer per UE")
+        if s.n_rnti != SystemConfig.n_rnti or d.port != DMRSConfig.port:
+            raise ValueError("layout_version=2 requires default scalar n_rnti and dmrs.port")
+        if (not isinstance(s.n_rntis, tuple) or len(s.n_rntis) != s.num_tx
+                or any(type(rnti) is not int or not 1 <= rnti <= 65519 for rnti in s.n_rntis)
+                or len(set(s.n_rntis)) != s.num_tx):
+            raise ValueError("system.n_rntis must contain one distinct RNTI in [1, 65519] per UE")
+        if (not isinstance(d.ports, tuple) or len(d.ports) != s.num_tx
+                or any(type(port) is not int or port not in (0, 2) for port in d.ports)
+                or len(set(d.ports)) != s.num_tx):
+            raise ValueError("dmrs.ports must contain one distinct port from {0, 2} per UE")
+        if (s.n_size_bwp, s.subcarrier_spacing_khz, s.mcs_table, s.mcs_index, s.n_cell_id) != (4, 15, 1, 9, 1):
+            raise ValueError("layout_version=2 requires 4 PRB, 15 kHz, MCS table 1 index 9, and n_cell_id=1")
+        if replace(d, ports=()) != DMRSConfig():
+            raise ValueError("layout_version=2 requires the frozen DMRS settings, including n_scid=0")
+        if self.baseline != BaselineConfig():
+            raise ValueError("layout_version=2 requires the frozen lin/LMMSE/maxlog and BP20 settings")
+
+    @property
+    def ue_table(self):
+        return tuple(UeConfig(port, rnti, self.system.n_cell_id, (1, 1), self.dmrs.n_scid)
+                     for port, rnti in zip(self.dmrs.ports, self.system.n_rntis, strict=True))
+
     def to_dict(self):
-        return asdict(self)
+        value = asdict(self)
+        if self.system.layout_version == 1:
+            del value["system"]["layout_version"], value["system"]["n_rntis"], value["dmrs"]["ports"]
+        return value
 
 
 def _validate_transformer(config):
@@ -358,6 +414,7 @@ class Experiment:
 
     def to_dict(self):
         value = asdict(self)
+        value["link"] = self.link.to_dict()
         if self.receiver.kind != "nrx":
             value["model"].pop("nrx")
             for key in ("source", "data", "evaluation"):

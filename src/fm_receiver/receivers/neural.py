@@ -4,6 +4,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from ..config.schema import require_legacy_layout
 from ..data.schema import ObservationBatch, ReceiverResult
 from ..sionna_adapter import soft_detect
 from .baseline import require_finite
@@ -12,6 +13,11 @@ from .baseline import require_finite
 class NeuralReceiverNetwork(nn.Module):
     def __init__(self, components, outer=None, codec=None, inner=None, *, front="outer"):
         super().__init__()
+        if inner is not None:
+            require_legacy_layout(components.adapter.layout_version, "B2/G-ECCT",
+                                  "G-ECCT supports the 1T1R v1 layout only.")
+        elif outer is not None:
+            require_legacy_layout(components.adapter.layout_version, "B1", "Multi-user B1 support is planned for M4.")
         self.outer = outer
         self.inner = inner
         if front not in ("outer", "soft_detection"):

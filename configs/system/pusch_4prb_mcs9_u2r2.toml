@@ -1,0 +1,8 @@
+[system]
+layout_version = 2
+num_tx = 2
+num_rx_ant = 2
+n_rntis = [1, 2]
+
+[dmrs]
+ports = [0, 2]

@@ -25,10 +25,11 @@ from .checkpoint import (atomic_save, checkpoint_model_config, checkpoint_source
                          preserve_random_state, random_state, read_checkpoint, restore_random,
                          resume_signature_matches)
 from .data import TrainingData
-from .stages import STAGES
+from .stages import STAGES, require_legacy_training
 
 
 def build_training(experiment: Experiment, device, options):
+    require_legacy_training(experiment, options.stage)
     config = experiment.link
     seed_all(options.seed, device, config.runtime.cpu_threads)
     model = E2EModel(config, device, options.seed)
@@ -174,6 +175,7 @@ def _init_identity(records):
 
 def train(experiment: Experiment, device, options, output, root, resume=False,
           allow_source_change=False, *, init=None, config_files=(), artifact_root=None):
+    require_legacy_training(experiment, options.stage)
     options.validate()
     init = {} if init is None else init
     if init.keys() - {"outer", "inner"}:

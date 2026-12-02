@@ -34,7 +34,8 @@ def check_dataset(directory, output, *, oracle=False, device="cpu"):
     """Validate all shards and record the optional label-derived BP oracle counts."""
     directory, output = Path(directory), output_path(output, directory)
     require_empty_output(output)
-    manifest = shards.read_manifest(directory)
+    manifest = shards.read_manifest(directory, consumer="Dataset evaluation/oracle",
+                                    support="Multi-user evaluation is planned for M3.")
     config = link_from_dataset(manifest["system_config"])
     device = resolve_device(device)
     seed_all(config.runtime.seed, device, config.runtime.cpu_threads)

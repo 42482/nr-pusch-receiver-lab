@@ -52,6 +52,7 @@ def parse_receiver(value):
 
 def _prediction_entries(path, dataset_sha256, manifest):
     recorded = shards.read_json(path / "manifest.json")
+    shards.require_legacy_manifest(recorded, "NRX predictions", "Multi-user prediction replay is planned for M5.")
     if (recorded.get("status") != "completed" or recorded.get("dataset_sha256") != dataset_sha256
             or recorded.get("layout_id") != manifest["layout_id"]):
         raise ValueError("Predictions belong to another/incomplete dataset or layout")
@@ -217,7 +218,8 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
     """Evaluate one dataset, optionally saving per-frame results for point-wise restart."""
     directory = Path(directory)
     output = output_path(output, directory)
-    metadata = shards.read_manifest(directory)
+    metadata = shards.read_manifest(directory, consumer="Paired evaluation",
+                                    support="Multi-user evaluation is planned for M3.")
     dataset_sha256 = shards.sha256(directory / "manifest.json")
     overrides = {key: value for key, value in dict(stop=stop, min_frames=min_frames,
                  target_block_errors=target_block_errors, digest=digest).items() if value is not None}

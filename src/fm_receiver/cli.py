@@ -8,6 +8,7 @@ import sys
 import traceback
 
 from .config import DEFAULT_LINK_CHECK, load_link_config
+from .config.schema import require_legacy_layout
 from .runtime import prepare_cache, resolve_device, environment_snapshot, seed_all
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -83,6 +84,10 @@ def _run(kind, argv=None):
     try:
         requested, config_files = load_link_config(args.config)
         config = _overrides(requested, args, kind)
+        if kind == "evaluate":
+            require_legacy_layout(config.system.layout_version, "Link checks", "Multi-user evaluation is planned for M3.")
+        else:
+            require_legacy_layout(config.system.layout_version, "Sample export", "Multi-user datasets are planned for M2.")
         if args.output:
             from .paths import data_path
             data_path(args.output)

@@ -11,7 +11,7 @@ from .schema import (
     BaselineConfig, DMRSConfig, DataConfig, EvaluationConfig, Experiment, ExperimentDataConfig,
     ExperimentEvaluationConfig, InnerModelConfig, LinkCheckConfig, LinkConfig, ModelConfig, NrxModelConfig,
     NrxSourceConfig, OuterModelConfig, OverfitConfig, ReceiverConfig, RuntimeConfig, SamplesConfig,
-    StageConfig, SystemConfig, TDLConfig, TestsetConfig, TrainingConfig,
+    StageConfig, SystemConfig, TDLConfig, TestsetConfig, TrainingConfig, require_legacy_layout,
 )
 
 DEFAULT_LINK_CHECK = Path("configs/link_checks/b0_awgn.toml")
@@ -71,8 +71,11 @@ def _toml_path(path):
 def _system(raw):
     _table(raw, SYSTEM_SECTIONS.keys() | {"profile"}, "system file")
     profile = _value(raw["profile"], str, "profile") if "profile" in raw else None
-    return LinkConfig(profile=profile, **{name: _section(cls, raw.get(name, {}))
-                                          for name, cls in SYSTEM_SECTIONS.items()})
+    link = LinkConfig(profile=profile, **{name: _section(cls, raw.get(name, {}))
+                                        for name, cls in SYSTEM_SECTIONS.items()})
+    if link.system.layout_version == 1 and ("n_rntis" in raw.get("system", {}) or "ports" in raw.get("dmrs", {})):
+        raise ValueError("system.n_rntis and dmrs.ports require layout_version=2")
+    return link
 
 
 def _included_system(path, raw):
@@ -166,6 +169,7 @@ def load_experiment(path: str | Path) -> tuple[Experiment, tuple[Path, ...]]:
     link = _validate_link(replace(link, runtime=_section(RuntimeConfig, raw.get("runtime", {}))))
     receiver = _section(ReceiverConfig, raw.get("receiver", {}))
     if receiver.kind == "nrx":
+        require_legacy_layout(link.system.layout_version, "NRX", "Multi-user NRX support is planned for M5.")
         return _nrx_experiment(raw, label, link, receiver), (path, source)
     _table(raw, raw.keys() - nrx_sections, "experiment file")
     if receiver.kind == "b0":
@@ -174,6 +178,11 @@ def load_experiment(path: str | Path) -> tuple[Experiment, tuple[Path, ...]]:
         return Experiment(label, link, receiver), (path, source)
     if receiver.kind not in ("b1", "b2"):
         raise ValueError(f"Unknown receiver kind: {receiver.kind!r}")
+    if receiver.kind == "b2":
+        require_legacy_layout(link.system.layout_version, "B2/G-ECCT (decoder and joint)",
+                              "G-ECCT supports the 1T1R v1 layout only.")
+    else:
+        require_legacy_layout(link.system.layout_version, "B1", "Multi-user B1 support is planned for M4.")
     model = parse_model_config(raw.get("model", {}))
     if model.outer is None or (model.inner is not None) != (receiver.kind == "b2"):
         raise ValueError("b1 requires model.outer and b2 requires model.outer and model.inner")

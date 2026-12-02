@@ -10,15 +10,22 @@ def require_finite(name, tensor):
 class BaselineReceiver:
     """Official PUSCHReceiver with observable, explicitly injected components."""
 
-    def __init__(self, receiver, channel_estimator, decoder, layout_id):
+    def __init__(self, receiver, channel_estimator, decoder, layout_id, *, rx_grid_shape=None):
         self.receiver = receiver
         self.channel_estimator = channel_estimator
         self.decoder = decoder
         self.layout_id = layout_id
+        self.rx_grid_shape = rx_grid_shape
 
     def __call__(self, observation: ObservationBatch) -> ReceiverResult:
         if observation.layout_id != self.layout_id:
             raise ValueError("Observation and receiver resource layouts differ")
+        if self.rx_grid_shape is not None:
+            if observation.y.shape[1:] != self.rx_grid_shape:
+                raise ValueError(f"Expected Y with shape [B,{','.join(map(str, self.rx_grid_shape))}]")
+            batch_size = len(observation.y)
+            if observation.no.shape not in ((), (batch_size,), (batch_size, 1), (batch_size, 1, 1)):
+                raise ValueError("Expected scalar or per-frame receiver noise variance")
         require_finite("Y", observation.y)
         require_finite("noise variance", observation.no)
         if not bool((observation.no > 0).all()):
