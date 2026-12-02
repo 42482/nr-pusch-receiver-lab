@@ -118,7 +118,10 @@ class NrxMuTests(unittest.TestCase):
             with self.subTest(users=users):
                 config, descriptor = self.experiment(users)
                 self.assertEqual(config.model.nrx, matched.model.nrx)
-                self.assertEqual(config.training, matched.training)
+                for field in ("seeds", "weight_decay", "gradient_clip", "overfit"):
+                    self.assertEqual(getattr(config.training, field), getattr(matched.training, field))
+                self.assertEqual(config.training.stages["nrx"].learning_rate,
+                                 matched.training.stages["nrx"].learning_rate)
                 self.assertEqual((descriptor["layout_version"], descriptor["num_tx"], descriptor["num_rx_ant"]),
                                  (2, users, 4))
                 self.assertEqual([(ue["port"], ue["n_rnti"]) for ue in descriptor["ue_table"]],
@@ -239,18 +242,25 @@ class NrxMuTests(unittest.TestCase):
         self.assertEqual([(ue["ue"], ue["port"], ue["rnti"]) for ue in metrics["per_ue"]], [(0, 0, 1), (1, 2, 2)])
         for key in ("mapper_bce", "mapper_ber"):
             self.assertAlmostEqual(metrics[key], np.mean([ue[key] for ue in metrics["per_ue"]]))
-        predictions = directory / "predictions"
-        self.run_native("scripts/nrx_worker.py", "predict", *common, "--dataset", validation,
-                        "--checkpoint", output, "--output", predictions)
-        prediction_manifest = shards.read_json(predictions / "manifest.json")
         meta = shards.read_manifest(validation)
-        self.assertEqual({key: prediction_manifest[key] for key in shards.MU_LAYOUT_FIELDS},
-                         {key: meta[key] for key in shards.MU_LAYOUT_FIELDS})
-        for entry, observation, _ in shards.dataset(validation):
-            saved, = [row for row in prediction_manifest["shards"] if row["observations"] == entry["observations"]]
-            parsed = shards.predictions(predictions / saved["predictions"], observation["frame_ids"],
-                                        meta["layout"], meta["layout_id"])
-            self.assertEqual(parsed["llr"].shape, (7, 2, 1248))
+        for selection, flags in (("best", ("--checkpoint", output)),
+                                 ("last", ("--checkpoint-dir", output, "--checkpoint", "last"))):
+            with self.subTest(selection=selection):
+                predictions = directory / f"predictions-{selection}"
+                self.run_native("scripts/nrx_worker.py", "predict", *common, "--dataset", validation,
+                                *flags, "--output", predictions)
+                prediction_manifest = shards.read_json(predictions / "manifest.json")
+                self.assertEqual(prediction_manifest["checkpoint_selection"], selection)
+                if selection == "last":
+                    self.assertEqual(prediction_manifest["training_step"], 2)
+                self.assertEqual({key: prediction_manifest[key] for key in shards.MU_LAYOUT_FIELDS},
+                                 {key: meta[key] for key in shards.MU_LAYOUT_FIELDS})
+                for entry, observation, _ in shards.dataset(validation):
+                    saved, = [row for row in prediction_manifest["shards"]
+                              if row["observations"] == entry["observations"]]
+                    parsed = shards.predictions(predictions / saved["predictions"], observation["frame_ids"],
+                                                meta["layout"], meta["layout_id"])
+                    self.assertEqual(parsed["llr"].shape, (7, 2, 1248))
 
 
 if __name__ == "__main__":

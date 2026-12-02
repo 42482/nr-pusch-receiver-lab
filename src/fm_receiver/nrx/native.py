@@ -209,13 +209,15 @@ def environment(tf):
             "torch_imported": "torch" in sys.modules}
 
 
-def predict_dataset(frontend, path, output, checkpoint_id, implementation):
+def predict_dataset(frontend, path, output, checkpoint_id, implementation, *, training=None):
     output.mkdir(parents=True, exist_ok=True)
     manifest = {"status": "running", "layout_id": frontend.layout_id,
                 "dataset_sha256": sha256(path / "manifest.json"), "checkpoint": checkpoint_id, "shards": [],
                 **implementation}
     if getattr(frontend, "layout_version", 1) == 2:
         manifest.update(frontend.layout)
+    if training is not None:
+        manifest.update(training)
     write_json(output / "manifest.json", manifest)
     filenames = set()
     for shard, obs, _ in dataset(path):
@@ -585,7 +587,9 @@ def main(root):
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--validation", type=Path)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--checkpoint-dir", type=Path, help="Training output directory for predict")
+    parser.add_argument("--checkpoint", metavar="last|best",
+                        help="Predict checkpoint selection (default: best). Also accepts a legacy training path.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--overfit", action="store_true")
@@ -594,13 +598,18 @@ def main(root):
     parser.add_argument("--steps", type=int)
     parser.add_argument("--max-hours", type=float, default=8.)
     args = parser.parse_args()
+    selection = args.checkpoint or "best"
+    if args.action == "predict" and args.checkpoint_dir is None and selection not in ("last", "best"):
+        args.checkpoint_dir, selection = Path(selection), "best"
     try:
-        args.output = output_path(args.output, *(path for path in (args.dataset, args.validation, args.checkpoint)
+        args.output = output_path(args.output, *(path for path in (args.dataset, args.validation, args.checkpoint_dir)
                                                 if path is not None))
         if args.action in ("probe", "predict"):
             require_empty_output(args.output)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
+    if args.action == "predict" and (args.checkpoint_dir is None or selection not in ("last", "best")):
+        parser.error("predict requires --checkpoint-dir DIR and accepts --checkpoint last|best")
     experiment = read_json(args.experiment)
     metadata = read_manifest(args.dataset)
     source = Path(experiment["sources"]["upstream"])
@@ -627,20 +636,30 @@ def main(root):
                        "native_inference_max_abs_difference": float(np.max(np.abs(logits-direct))),
                        "parameters": frontend.training.count_params(), **implementation})
     else:
+        saved = read_json(args.checkpoint_dir / "manifest.json")
+        if saved["identity"]["experiment"] != experiment_fingerprint(experiment):
+            raise ValueError("Inference experiment differs from training")
+        if selection == "last":
+            path, training = last_checkpoint(args.checkpoint_dir, saved)
+        else:
+            name = saved.get("best_checkpoint")
+            if not name:
+                raise ValueError("No committed best NRX checkpoint")
+            hashes = saved["best_checkpoint_hashes"]
+            path = verified_checkpoint(args.checkpoint_dir, name, hashes)
+            training = None
+            if experiment.get("layout_version") == 2:
+                step = checkpoint_step(name, "best")
+                training = prediction_training(saved, step, "best", name, hashes)
+        if training is not None and training["training_seed"] != args.seed:
+            raise ValueError("Prediction seed differs from the training seed")
         # Inference deliberately never opens label files.
         first = next(dataset(args.dataset))[1]
         frontend.predict(first["y"][:1])
         checkpoint = tf.train.Checkpoint(model=frontend.inference)
-        saved = read_json(args.checkpoint / "manifest.json")
-        path = saved.get("best_checkpoint")
-        if not path:
-            raise ValueError("No committed best NRX checkpoint")
-        if saved["identity"]["experiment"] != experiment_fingerprint(experiment):
-            raise ValueError("Inference experiment differs from training")
-        path = verified_checkpoint(args.checkpoint, path, saved["best_checkpoint_hashes"])
         checkpoint.restore(str(path)).assert_existing_objects_matched().expect_partial()
         with empty_output(args.output):
-            predict_dataset(frontend, args.dataset, args.output, str(path), implementation)
+            predict_dataset(frontend, args.dataset, args.output, str(path), implementation, training=training)
     return 0
 
 
@@ -676,3 +695,31 @@ def verified_checkpoint(base, name, hashes):
     if checkpoint_hashes(prefix, base) != hashes:
         raise ValueError(f"TensorFlow checkpoint files or digests differ: {name}")
     return prefix
+
+
+def checkpoint_step(name, selection):
+    match = re.fullmatch(rf"{selection}/ckpt-(\d+)", name) if isinstance(name, str) else None
+    if match is None:
+        raise ValueError(f"Invalid {selection} NRX checkpoint prefix: {name!r}")
+    return int(match[1])
+
+
+def prediction_training(saved, step, selection, name, hashes):
+    seed = saved["identity"].get("seed")
+    if type(seed) is not int:
+        raise ValueError("Missing NRX training seed")
+    return {"training_seed": seed, "training_step": step, "checkpoint_selection": selection,
+            "checkpoint_identity": {"prefix": name, "file_sha256": hashes}}
+
+
+def last_checkpoint(directory, saved):
+    """Verify the committed last checkpoint using the training manifest and resume pointer."""
+    directory = Path(directory)
+    pointer = read_json(directory / "resume.json")
+    step, name = pointer.get("step"), pointer.get("checkpoint")
+    if (type(step) is not int or type(saved.get("step")) is not int or step != saved["step"]
+            or checkpoint_step(name, "last") != step):
+        raise ValueError("Committed last NRX checkpoint step differs from the training manifest")
+    hashes = pointer.get("checkpoint_hashes")
+    path = verified_checkpoint(directory, name, hashes)
+    return path, prediction_training(saved, step, "last", name, hashes)

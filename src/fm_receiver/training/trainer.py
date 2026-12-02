@@ -11,7 +11,7 @@ from torch import nn
 
 from ..config import Experiment, StageConfig
 from ..data.schema import ReceiverResult
-from ..data.shards import writer_lock
+from ..data.shards import sha256, writer_lock
 from ..decoders.tb import bp20_contract, decode_mapper_oracle
 from ..e2e_model import E2EModel
 from ..models.outer import OuterTransformer
@@ -433,6 +433,8 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
             if not passed and status["status"] == "completed":
                 status["status"] = "overfit_failed"
         status.update(step=step, elapsed_seconds=previous_elapsed + time.monotonic() - started)
+        if config.system.layout_version == 2 and status["status"] == "completed":
+            status["last_checkpoint_sha256"] = sha256(output / "last.pt")
         write_json(output / "manifest.json", status)
         return status
     except BaseException as exc:

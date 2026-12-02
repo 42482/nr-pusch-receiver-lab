@@ -417,7 +417,7 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
                                for channel, snr in selected],
                     "tb_size": metadata["layout"]["tb_size"], "provenance": provenance,
                     "paired_observations": True, "restarted_from_beginning": resume, **layout}
-        if multi_user and rule.stop == "adaptive":
+        if multi_user and (rule.stop == "adaptive" or metadata.get("diagnostic") or metadata.get("formal") is False):
             manifest.update(diagnostic=True, formal=False)
         if per_frame:
             manifest["per_frame"] = entries

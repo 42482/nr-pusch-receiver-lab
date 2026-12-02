@@ -1,6 +1,7 @@
 """Threshold crossings and paired bootstrap for persisted receiver evaluations."""
 
 from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -127,7 +128,20 @@ def summarize(seed, channel, names, snr, frames, counts, sampled_counts, compari
     return x_rows, delta_rows
 
 
-def _load_mu_evaluation(directory):
+@dataclass
+class MuEvaluation:
+    manifest: dict
+    layout: dict
+    points: dict
+    names: list
+    rows: dict
+    ids: dict
+    errors: dict
+    digests: dict
+    invariant_flags: dict
+
+
+def _load_mu_evaluation(directory, invariant_receivers):
     from .paired import mu_layout, read_per_frame, validate_mu_point
     from ..data.shards import read_json
 
@@ -162,7 +176,9 @@ def _load_mu_evaluation(directory):
             or tuple(map(point, entries)) != tuple(requested) or requested.keys() != grouped.keys()):
         raise ValueError("Evaluation point coverage differs")
     tb_size = manifest["tb_size"]
-    ids, errors, digests, seen_ids = {}, {}, {}, set()
+    if not set(invariant_receivers) <= set(names):
+        raise ValueError("Evaluation is missing a seed-independent receiver")
+    ids, errors, digests, invariant_flags, seen_ids = {}, {}, {}, {}, set()
     for entry in entries:
         key = point(entry)
         values = grouped[key]
@@ -177,48 +193,64 @@ def _load_mu_evaluation(directory):
         seen_ids.update(ids[key])
         errors[key] = np.stack([arrays[f"{name}/tb_error"] for name in names])
         digests[key] = tuple(values[0][field] for field in ("input_sha256", "observation_sha256"))
-    return (dataset, layout, requested, tb_size), names, ids, errors, digests
+        invariant_flags[key] = {f"{name}/{field}": arrays[f"{name}/{field}"]
+                                for name in invariant_receivers
+                                for field in ("tb_error", "crc_ok", "bit_errors")}
+    return MuEvaluation(manifest, layout, requested, names, grouped, ids, errors, digests, invariant_flags)
 
 
-def compare_evaluations(evaluations, comparisons=None, *, replicates=10000, seed=0):
-    """Return overall and per-UE x10/delta rows for seed -> v2 evaluation directory.
-
-    Comparisons maps an effect name to receiver pairs (a, b) for x10(a) - x10(b).
-    All evaluated receivers and training seeds share the same bootstrap draws.
-    """
-    from .metrics import ue_labels
-
+def load_mu_evaluations(evaluations, *, invariant_receivers=()):
+    """Read paired v2 evaluations and verify seed-independent receiver results when requested."""
     if not evaluations:
         raise ValueError("Provide at least one v2 evaluation")
-    reference = None
-    names, ids, errors = {}, {}, {}
-    comparisons = {effect: tuple(pairs) for effect, pairs in (comparisons or {}).items()}
-    for key, directory in evaluations.items():
-        identity, names[key], ids[key], errors[key], digests = _load_mu_evaluation(directory)
-        if reference is None:
-            reference = identity
-            first_ids = ids[key]
-            first_digests = digests
-        elif identity != reference:
+    runs = {key: _load_mu_evaluation(directory, invariant_receivers) for key, directory in evaluations.items()}
+    reference = next(iter(runs.values()))
+    for key, run in runs.items():
+        if (run.layout != reference.layout or run.points != reference.points
+                or any(run.manifest[field] != reference.manifest[field] for field in ("dataset_sha256", "tb_size"))):
             raise ValueError("Evaluation dataset, point coverage or ordered UE layout differs")
-        elif any(not np.array_equal(first_ids[point], values) for point, values in ids[key].items()):
+        if any(not np.array_equal(reference.ids[point], values) for point, values in run.ids.items()):
             raise ValueError("Evaluation frame IDs or order differ")
-        elif digests != first_digests:
+        if run.digests != reference.digests:
             raise ValueError("Evaluation paired input digests differ")
-        if any(name not in names[key] for pairs in comparisons.values() for pair in pairs for name in pair):
-            raise ValueError(f"Comparison receiver is missing for seed {key}")
+        if invariant_receivers and run is not reference:
+            _check_invariant_receivers(reference, run, key, invariant_receivers)
+    return runs
 
-    sampled = bootstrap_counts(ids, errors, replicates, seed=seed)
-    _, layout, points, _ = reference
-    users = layout["num_tx"]
-    labels = ue_labels(layout["ue_table"])
+
+def _check_invariant_receivers(reference, run, seed, names):
+    fields = ("frames", "total_blocks", "total_bits", "block_errors", "bit_errors", "crc_failures")
+
+    def counts(rows):
+        return {(row["receiver"], row["ue"]): tuple(row[field] for field in fields)
+                for row in rows if row["receiver"] in names}
+
+    for point, rows in run.rows.items():
+        if counts(rows) != counts(reference.rows[point]):
+            raise ValueError(f"Classical receiver counts differ at {point}, seed {seed}")
+        for field, flags in run.invariant_flags[point].items():
+            if not np.array_equal(flags, reference.invariant_flags[point][field]):
+                raise ValueError(f"Classical receiver per-frame {field} differs at {point}, seed {seed}")
+
+
+def summarize_mu_evaluations(runs, sampled, comparisons=None, *, channels=None):
+    """Summarize x10 and paired deltas on selected channels using shared bootstrap counts."""
+    from .metrics import ue_labels
+
+    reference = next(iter(runs.values()))
+    users = reference.layout["num_tx"]
+    labels = ue_labels(reference.layout["ue_table"])
+    comparisons = {effect: tuple(pairs) for effect, pairs in (comparisons or {}).items()}
+    selected = set(channels) if channels is not None else {channel for channel, _ in reference.points}
     x_rows, delta_rows = [], []
-    for key in evaluations:
-        for channel in sorted({channel for channel, _ in points}):
-            grid = sorted(point for point in points if point[0] == channel)
+    for key, run in runs.items():
+        if any(name not in run.names for pairs in comparisons.values() for pair in pairs for name in pair):
+            raise ValueError(f"Comparison receiver is missing for seed {key}")
+        for channel in sorted(selected):
+            grid = sorted(point for point in run.points if point[0] == channel)
             snrs = [snr for _, snr in grid]
-            frames = np.array([len(ids[key][point]) for point in grid])
-            counts = np.stack([errors[key][point].sum(axis=1) for point in grid], axis=-1)
+            frames = np.array([len(run.ids[point]) for point in grid])
+            counts = np.stack([run.errors[point].sum(axis=1) for point in grid], axis=-1)
             draws = np.stack([sampled[key][point] for point in grid], axis=-1)
             for label in labels:
                 ue = label["ue"]
@@ -226,10 +258,18 @@ def compare_evaluations(evaluations, comparisons=None, *, replicates=10000, seed
                     actual, resampled, totals = counts.sum(axis=1), draws.sum(axis=2), frames * users
                 else:
                     actual, resampled, totals = counts[:, ue], draws[:, :, ue], frames
-                xs, deltas = summarize(key, channel, names[key], snrs, totals, actual, resampled, comparisons)
+                xs, deltas = summarize(key, channel, run.names, snrs, totals, actual, resampled, comparisons)
                 x_rows.extend(row | label for row in xs)
                 delta_rows.extend(row | label for row in deltas)
     return x_rows, delta_rows
+
+
+def compare_evaluations(evaluations, comparisons=None, *, replicates=10000, seed=0):
+    """Return overall and per-UE x10/delta rows with shared draws across runs and receivers."""
+    runs = load_mu_evaluations(evaluations)
+    sampled = bootstrap_counts({key: run.ids for key, run in runs.items()},
+                               {key: run.errors for key, run in runs.items()}, replicates, seed=seed)
+    return summarize_mu_evaluations(runs, sampled, comparisons)
 
 
 def winner(intervals, arm_order):
@@ -243,12 +283,16 @@ def winner(intervals, arm_order):
 
 
 def comparison_tables(comparisons, delta_rows, seeds, channels):
-    """Group single-factor differences by pair and channel for reporting."""
-    deltas = {(row["effect"], row["channel"], row["seed"], row["a"], row["b"]): row for row in delta_rows}
+    """Group differences by pair, channel, and UE for reporting."""
+    deltas = {(row["effect"], row["channel"], row["seed"], row["a"], row["b"], row.get("ue")): row
+              for row in delta_rows}
+    labeled = any("ue" in row for row in delta_rows)
+    ues = tuple(dict.fromkeys(row.get("ue") for row in delta_rows)) if labeled else (None,)
     return {
         effect: [dict(channel=channel, a=a, b=b,
-                      rows=[deltas[effect, channel, seed, a, b] for seed in seeds])
-                 for a, b in pairs for channel in channels]
+                      rows=[deltas[effect, channel, seed, a, b, ue] for seed in seeds],
+                      **({"ue": ue} if labeled else {}))
+                 for a, b in pairs for channel in channels for ue in ues]
         for effect, pairs in comparisons.items()
     }
 

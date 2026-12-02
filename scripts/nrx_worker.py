@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native TensorFlow worker; does not install/import the main PyTorch package."""
+"""Native TensorFlow worker. Predict with --checkpoint-dir DIR --checkpoint last|best."""
 
 from pathlib import Path
 import sys

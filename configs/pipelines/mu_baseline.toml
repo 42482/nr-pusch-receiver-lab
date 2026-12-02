@@ -1,0 +1,151 @@
+name = "mu_baseline"
+max_hours = 72.0
+job_max_hours = 12.0
+
+[matrix]
+topology = ["u1r4", "u2r4"]
+seed = [42, 43]
+
+[environments.main]
+python = ".conda/fm-receiver/bin/python"
+
+[environments.nrx]
+python = ".conda/nrx-reference/bin/python"
+path_prepend = [".conda/nrx-reference/lib/python3.10/site-packages/nvidia/cuda_nvcc/bin"]
+variables = { XLA_FLAGS = "--xla_gpu_cuda_data_dir={root}/.conda/nrx-reference/lib/python3.10/site-packages/nvidia/cuda_nvcc" }
+
+[[jobs]]
+name = "testset_{topology}"
+command = ["scripts/make_dataset.py", "--testset", "{root}/configs/testsets/mu_{topology}_test.toml",
+           "--output", "{output}", "--device", "cuda:0"]
+resume_when = "manifest.json"
+smoke_args = ["--frames-per-point", "4", "--points", "tdl-a:-6,tdl-a:0,tdl-a:10,double-tdl:6,double-tdl:8,double-tdl:10"]
+
+[[jobs]]
+name = "b1_gate_{topology}_{seed}"
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/b1_mu_{topology}.toml",
+           "--stage", "outer", "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}", "--overfit"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_omit = ["--overfit"]
+smoke_args = ["--steps", "1", "--batch-size", "2", "--microbatch", "2", "--validation-frames", "4"]
+
+[[jobs]]
+name = "b1_train_{topology}_{seed}"
+deps = ["b1_gate_{topology}_{seed}"]
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/b1_mu_{topology}.toml",
+           "--stage", "outer", "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_args = ["--steps", "1", "--batch-size", "2", "--microbatch", "2", "--validation-frames", "4"]
+
+[[jobs]]
+name = "nrx_prepare_{topology}"
+gpu = false
+requires = ["nrx"]
+command = ["scripts/nrx_prepare.py", "--experiment", "{root}/configs/experiments/nrx_mu_{topology}.toml",
+           "--output", "{output}/experiment.json", "--portable"]
+
+[[jobs]]
+name = "nrx_overfit_data_{topology}"
+command = ["scripts/make_dataset.py", "--experiment", "{root}/configs/experiments/nrx_mu_{topology}.toml",
+           "--stage", "nrx", "--kind", "overfit", "--seed", "42", "--output", "{output}", "--device", "cuda:0"]
+resume_when = "manifest.json"
+smoke_args = ["--frames", "16"]
+
+[[jobs]]
+name = "oracle_{topology}"
+deps = ["nrx_overfit_data_{topology}"]
+command = ["scripts/check_dataset.py", "--dataset", "{job:nrx_overfit_data_{topology}}", "--oracle",
+           "--output", "{output}", "--device", "cuda:0"]
+
+[[jobs]]
+name = "nrx_probe_{topology}"
+deps = ["nrx_prepare_{topology}", "oracle_{topology}"]
+environment = "nrx"
+command = ["scripts/nrx_worker.py", "probe", "--experiment", "{job:nrx_prepare_{topology}}/experiment.json",
+           "--dataset", "{job:nrx_overfit_data_{topology}}", "--output", "{output}"]
+
+[[jobs]]
+name = "nrx_gate_{topology}_{seed}"
+deps = ["nrx_prepare_{topology}", "nrx_probe_{topology}", "nrx_overfit_data_{topology}"]
+environment = "nrx"
+requires = ["main"]
+command = ["scripts/nrx_worker.py", "train", "--experiment", "{job:nrx_prepare_{topology}}/experiment.json",
+           "--dataset", "{job:nrx_overfit_data_{topology}}", "--validation", "{job:nrx_overfit_data_{topology}}",
+           "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}", "--overfit"]
+resume_when = "resume.json"
+resume_args = ["--resume"]
+smoke_omit = ["--overfit"]
+smoke_args = ["--steps", "1"]
+
+[[jobs]]
+name = "nrx_validation_{topology}"
+command = ["scripts/make_dataset.py", "--experiment", "{root}/configs/experiments/nrx_mu_{topology}.toml",
+           "--stage", "nrx", "--kind", "validation", "--seed", "42", "--output", "{output}", "--device", "cuda:0"]
+resume_when = "manifest.json"
+smoke_args = ["--frames", "4"]
+
+[[jobs]]
+name = "nrx_train_data_{topology}_{seed}"
+deps = ["nrx_gate_{topology}_{seed}"]
+command = ["scripts/make_dataset.py", "--experiment", "{root}/configs/experiments/nrx_mu_{topology}.toml",
+           "--stage", "nrx", "--kind", "train", "--seed", "{seed}", "--output", "{output}", "--device", "cuda:0"]
+resume_when = "manifest.json"
+smoke_args = ["--frames", "16"]
+
+[[jobs]]
+name = "nrx_train_{topology}_{seed}"
+deps = ["nrx_train_data_{topology}_{seed}", "nrx_validation_{topology}", "nrx_prepare_{topology}"]
+environment = "nrx"
+command = ["scripts/nrx_worker.py", "train", "--experiment", "{job:nrx_prepare_{topology}}/experiment.json",
+           "--dataset", "{job:nrx_train_data_{topology}_{seed}}", "--validation", "{job:nrx_validation_{topology}}",
+           "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}"]
+resume_when = "resume.json"
+resume_args = ["--resume"]
+smoke_args = ["--steps", "1"]
+
+[[jobs]]
+name = "train_check_{topology}_{seed}"
+gpu = false
+deps = ["b1_train_{topology}_{seed}", "nrx_train_{topology}_{seed}"]
+command = ["scripts/check_training.py", "--b1", "{job:b1_train_{topology}_{seed}}",
+           "--nrx", "{job:nrx_train_{topology}_{seed}}", "--topology", "{topology}", "--seed", "{seed}",
+           "--output", "{output}"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "nrx_predict_last_{topology}_{seed}"
+deps = ["train_check_{topology}_{seed}", "testset_{topology}", "nrx_prepare_{topology}"]
+environment = "nrx"
+command = ["scripts/nrx_worker.py", "predict", "--experiment", "{job:nrx_prepare_{topology}}/experiment.json",
+           "--dataset", "{job:testset_{topology}}", "--checkpoint-dir", "{job:nrx_train_{topology}_{seed}}",
+           "--checkpoint", "last", "--output", "{output}", "--seed", "{seed}"]
+
+[[jobs]]
+name = "eval_{topology}_{seed}"
+deps = ["testset_{topology}", "b1_train_{topology}_{seed}", "train_check_{topology}_{seed}",
+        "nrx_predict_last_{topology}_{seed}"]
+command = ["scripts/evaluate.py", "--output", "{output}", "--dataset", "{job:testset_{topology}}", "--device", "cuda:0",
+           "--stop", "fixed", "--per-frame",
+           "--receiver", "b0=b0", "--receiver", "kbest=kbest", "--receiver", "ep=ep",
+           "--receiver", "b1=b1:checkpoint={job:b1_train_{topology}_{seed}}/last.pt",
+           "--receiver", "nrx=nrx:predictions={job:nrx_predict_last_{topology}_{seed}}",
+           "--column", "topology={topology}", "--column", "training_seed={seed}"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+
+[[jobs]]
+name = "analyze_{topology}"
+gpu = false
+deps = ["eval_{topology}_42", "eval_{topology}_43"]
+command = ["scripts/analyze_mu_baseline.py", "--topology", "{topology}", "--output", "{output}",
+           "--eval-42", "{job:eval_{topology}_42}", "--eval-43", "{job:eval_{topology}_43}"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "report"
+gpu = false
+deps = ["eval_u1r4_42", "eval_u1r4_43", "eval_u2r4_42", "eval_u2r4_43", "analyze_u1r4", "analyze_u2r4"]
+command = ["scripts/report.py", "--output", "{output}", "{job:eval_u1r4_42}", "{job:eval_u1r4_43}",
+           "{job:eval_u2r4_42}", "{job:eval_u2r4_43}"]
