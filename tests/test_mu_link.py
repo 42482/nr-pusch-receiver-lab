@@ -11,14 +11,11 @@ import torch
 from sionna.phy.nr import PUSCHConfig, PUSCHReceiver, PUSCHTransmitter
 
 from fm_receiver.builders import build_ep_receiver, build_kbest_receiver, build_pusch
-from fm_receiver.channels import SoftwareChannel
 from fm_receiver.config import LinkConfig, load_experiment, load_link_config
 from fm_receiver.config.loader import link_from_dataset
 from fm_receiver.data import shards
-from fm_receiver.data.datasets import _system_metadata, export_training, make_testset
-from fm_receiver.data.export import export_samples
+from fm_receiver.data.datasets import _system_metadata
 from fm_receiver.data.schema import ObservationBatch
-from fm_receiver.e2e_model import E2EModel
 from fm_receiver.evaluation import link_checks, oracle, paired, report
 from fm_receiver.hardware.capture import WaveformSpec, export_waveform
 from fm_receiver.models.outer import OuterTransformer
@@ -323,11 +320,6 @@ class MuGuardTests(unittest.TestCase):
         model = SimpleNamespace(components=components)
         self.assertIs(build_receiver("b0", components), components.receiver)
         checks = (
-            ("AWGN/TDL.*M2", lambda: SoftwareChannel("cpu", adapter.resource_grid, config.tdl)),
-            ("AWGN/TDL.*M2", lambda: E2EModel(config, "cpu", 42)),
-            ("Dataset export.*M2", lambda: make_testset(None, config, None, "cpu", ROOT)),
-            ("Dataset export.*M2", lambda: export_training(experiment, "joint", 42, "train", None, "cpu", ROOT)),
-            ("Sample export.*M2", lambda: export_samples(config, "cpu", None)),
             ("Link checks.*M3", lambda: link_checks.evaluate(config, "cpu", None)),
             ("OFDM loopback.*M3", lambda: link_checks.ofdm_loopback(model, None)),
             ("B1.*M4", lambda: OuterTransformer(adapter)),
@@ -367,11 +359,7 @@ class MuGuardTests(unittest.TestCase):
                         "system_config": config.to_dict(), "layout": layout}
             shards.write_json(directory / "manifest.json", manifest)
             for error, call in (
-                ("Dataset shards.*M2", lambda: shards.read_manifest(directory)),
-                ("Dataset shards.*M2", lambda: shards.read_shard(directory, manifest, {})),
-                ("Observation shards.*M2", lambda: shards.observations(None, layout)),
-                ("Label shards.*M2", lambda: shards.labels(None, None, layout)),
-                ("Prediction shards.*M5", lambda: shards.predictions(None, None, layout, None)),
+                ("Dataset schema 1.*Schema 2", lambda: shards.read_manifest(directory)),
                 ("Paired evaluation.*M3", lambda: paired.evaluate(directory, [], output, ROOT)),
                 ("Dataset evaluation/oracle.*M3", lambda: oracle.check_dataset(directory, output)),
                 ("Evaluation report.*M3", lambda: report.build_report([directory], output)),

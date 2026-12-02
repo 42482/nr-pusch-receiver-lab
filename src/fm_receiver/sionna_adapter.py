@@ -72,6 +72,7 @@ class PuschAdapter:
         rg = self.resource_grid
         # Consumers that accept just a Sionna component still need to distinguish v2 1T1R.
         rg.layout_version = self.encoder.layout_version = self.layout_version
+        rg.num_rx_ant = self.num_rx_ant
         if self.type_grid.shape != (self.num_tx, 1, 14, 48):
             raise RuntimeError("Unexpected layout_version=2 resource grid shape")
         self.data_mask = self.type_grid[:, 0] == 0

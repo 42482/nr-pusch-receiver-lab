@@ -10,7 +10,8 @@ import numpy as np
 import torch
 
 from . import shards
-from ..config.schema import require_legacy_layout
+from ..channels import mu_channel_identity
+from ..config.schema import LEGACY_CHANNELS
 from ..e2e_model import E2EModel
 from ..evaluation.metrics import noise_totals
 from ..provenance import collect
@@ -69,15 +70,20 @@ def _entries(frames, shard_size, first=0, channel=None, snr=None):
 def _write_shard(output, manifest, entry, batches):
     ids = np.concatenate([batch.observation.frame_ids.cpu().numpy() for batch in batches]).astype(np.int64)
     y = np.concatenate([batch.observation.y.cpu().numpy() for batch in batches]).astype(np.complex64)
-    no = np.concatenate([np.full(len(batch.observation.frame_ids), float(batch.observation.no), np.float32)
-                         for batch in batches])
+    if manifest["schema_version"] == shards.MU_SCHEMA:
+        no = np.concatenate([batch.observation.no.reshape(-1).expand(len(batch.observation.frame_ids)).cpu().numpy()
+                             for batch in batches]).astype(np.float32)
+    else:
+        no = np.concatenate([np.full(len(batch.observation.frame_ids), float(batch.observation.no), np.float32)
+                             for batch in batches])
     mapper = np.concatenate([batch.labels.mapper_bits.cpu().numpy() for batch in batches]).astype(np.uint8)
     tb = np.concatenate([batch.labels.tb_bits.cpu().numpy() for batch in batches]).astype(np.uint8)
     obs_path, label_path = output / entry["observations"], output / entry["labels"]
     shards.save_npz(obs_path, frame_ids=ids, y=y, no=no, layout_id=np.asarray(manifest["layout_id"]))
     shards.save_npz(label_path, frame_ids=ids, mapper_bits=mapper, tb_bits=tb)
     entry = {**entry, "observation_sha256": shards.sha256(obs_path), "label_sha256": shards.sha256(label_path)}
-    if entry["channel"] is not None and manifest["identity"]["batch_size"] == 16:
+    if (manifest["schema_version"] == shards.SCHEMA and entry["channel"] is not None
+            and manifest["identity"]["batch_size"] == 16):
         # Store the original reductions so a 16-frame evaluation prefix retains round1 noise metrics.
         entry["noise_batches"] = [list(noise_totals(batch.noise)) for batch in batches]
     shards.read_shard(output, manifest, entry, with_labels=True)
@@ -97,14 +103,23 @@ def _write_dataset(output, model, identity, entries, batches, provenance, metada
     identity = {**identity, "frames": sum(entry["frames"] for entry in entries),
                 "system_config": _system_metadata(model.config, model.device),
                 "source_hashes": provenance["file_hashes"]}
+    multi_user = adapter.layout_version == 2
+    schema = shards.MU_SCHEMA if multi_user else shards.SCHEMA
+    layout = adapter.metadata()
+    layout_identity = {key: layout[key] for key in shards.MU_LAYOUT_FIELDS} if multi_user else {}
+    if multi_user:
+        identity.update(layout=layout_identity, channel_model=mu_channel_identity(model.config.tdl, adapter.num_tx))
     # Normalize tuples before comparing with the JSON representation.
     identity = json.loads(json.dumps(identity))
+    if multi_user:
+        layout_identity = identity["layout"]
+        layout.update(layout_identity)
     if path.exists():
         manifest = shards.read_json(path)
-        shards.require_legacy_manifest(manifest, "Dataset restart", "Multi-user datasets are planned for M2.")
-        if (manifest.get("schema_version") != shards.SCHEMA or manifest["identity"] != identity
+        if (manifest.get("schema_version") != schema or manifest["identity"] != identity
                 or manifest["layout_id"] != adapter.layout_id):
             raise ValueError("Dataset restart identity differs")
+        shards.validate_manifest_layout(manifest)
         shards.verify_file(output, manifest["layout_file"], manifest["layout_sha256"])
         existing = manifest["shards"]
         if (len(existing) > len(entries) or any(
@@ -123,10 +138,12 @@ def _write_dataset(output, model, identity, entries, batches, provenance, metada
         shards.save_npz(layout_path, type_grid=adapter.type_grid.cpu().numpy(),
                         pilots=adapter.resource_grid.pilot_pattern.pilots.cpu().numpy(),
                         data_re_indices=adapter.data_re_indices.cpu().numpy())
-        manifest = {"schema_version": shards.SCHEMA, "status": "running", "identity": identity,
-                    "layout_id": adapter.layout_id, "layout": adapter.metadata(), "layout_file": "layout.npz",
+        manifest = {"schema_version": schema, "status": "running", "identity": identity,
+                    "layout_id": adapter.layout_id, "layout": layout, "layout_file": "layout.npz",
                     "layout_sha256": shards.sha256(layout_path), "system_config": identity["system_config"],
-                    "frames": identity["frames"], "shards": [], **metadata}
+                    "frames": identity["frames"], "shards": [], **metadata, **layout_identity}
+        if multi_user:
+            shards.validate_manifest_layout(manifest)
     known = len(manifest["shards"])
     manifest.update(status="running", provenance=provenance)
     shards.write_json(path, manifest)
@@ -137,15 +154,21 @@ def _write_dataset(output, model, identity, entries, batches, provenance, metada
         manifest.update(exported_frames=exported, heartbeat_epoch=time.time())
         shards.write_json(path, manifest)
         print(f"Export {identity['kind']}: {exported}/{manifest['frames']}", flush=True)
-    manifest.update(status="completed", heartbeat_epoch=time.time())
+    manifest["status"] = "completed"
+    if multi_user:
+        manifest.pop("heartbeat_epoch", None)
+    else:
+        manifest["heartbeat_epoch"] = time.time()
     shards.write_json(path, manifest)
     return manifest
 
 
 @torch.inference_mode()
 def make_testset(testset, config, output, device, root, *, points=None, diagnostic=False):
-    require_legacy_layout(config.system.layout_version, "Dataset export", "Multi-user datasets are planned for M2.")
     testset.validate()
+    multi_user = config.system.layout_version == 2
+    if not multi_user and any(channel not in LEGACY_CHANNELS for channel in testset.channels):
+        raise ValueError("The selected testset channel requires layout_version=2")
     grid = {(channel, snr): (ci * len(testset.snr_db) + si,
                              testset.seed_base + ci * testset.channel_seed_stride + si)
             for ci, channel in enumerate(testset.channels) for si, snr in enumerate(testset.snr_db)}
@@ -163,10 +186,17 @@ def make_testset(testset, config, output, device, root, *, points=None, diagnost
                 known -= len(entries)
                 continue
             point_index, seed = grid[point]
+            model.next_frame_id = point_index * frames
+            if multi_user:
+                model.next_frame_id += sum(entry["frames"] for entry in entries[:known])
+                for entry in entries[known:]:
+                    yield [model.generate(min(batch_size, entry["frames"] - start), *point, data_seed=seed)
+                           for start in range(0, entry["frames"], batch_size)]
+                known = 0
+                continue
             seed_all(seed, device, config.runtime.cpu_threads)
             model.payload_rng.manual_seed(seed + 1)
-            model.next_frame_id = point_index * frames
-            # Regenerate the committed prefix of a partially written point to restore its RNG state.
+            # Restore the legacy process RNG by regenerating the committed prefix.
             for index, entry in enumerate(entries):
                 group = [model.generate(min(batch_size, entry["frames"] - start), *point)
                          for start in range(0, entry["frames"], batch_size)]
@@ -190,13 +220,15 @@ def make_testset(testset, config, output, device, root, *, points=None, diagnost
 
 @torch.inference_mode()
 def export_training(experiment, stage, seed, kind, output, device, root, *, shard_frames=None, frames=None):
-    require_legacy_layout(experiment.link.system.layout_version, "Dataset export",
-                          "Multi-user datasets are planned for M2.")
     if shard_frames is None:
         shard_frames = experiment.data.shard_frames if experiment.data is not None else 1024
     if kind not in TRAINING_KINDS or shard_frames <= 0:
         raise ValueError("Invalid training dataset kind or shard size")
-    options = TrainOptions.from_experiment(experiment, stage, seed, overfit=kind == "overfit")
+    options = TrainOptions.for_data(experiment, stage, seed, overfit=kind == "overfit")
+    config = experiment.link
+    channels = (options.overfit_config.channel,) if options.overfit else options.data.channels
+    if config.system.layout_version == 1 and any(channel not in LEGACY_CHANNELS for channel in channels):
+        raise ValueError("The selected training data channel requires layout_version=2")
     batch_size = options.batch_size
     full_frames = {"overfit": options.overfit_config.frames, "train": options.steps * batch_size,
                    "validation": options.validation_frames}[kind]
@@ -205,7 +237,6 @@ def export_training(experiment, stage, seed, kind, output, device, root, *, shar
         raise ValueError(f"Diagnostic frame count must be between 1 and {full_frames}")
     frames = frames if diagnostic else full_frames
     shard_size = _shard_size(shard_frames, batch_size)
-    config = experiment.link
     # Match legacy physical-link construction. TrainingData independently seeds every group.
     seed_all(42, device, config.runtime.cpu_threads)
     model = E2EModel(config, device, 42)

@@ -1,6 +1,7 @@
 """Validated dataset shards shared by file-based receivers."""
 
 from contextlib import contextmanager
+from dataclasses import asdict
 import fcntl
 import hashlib
 import json
@@ -14,7 +15,8 @@ from ..config.schema import require_legacy_layout
 from ..paths import require_empty_output
 
 SCHEMA = 1
-_MU_SUPPORT = "Multi-user datasets and shards are planned for M2."
+MU_SCHEMA = 2
+MU_LAYOUT_FIELDS = ("layout_version", "num_tx", "num_rx_ant", "ue_table", "layout_id")
 
 
 def read_json(path):
@@ -103,16 +105,33 @@ def _dimension(layout, field):
     return size
 
 
+def _topology(layout):
+    version = layout.get("layout_version", 1)
+    if version == 1:
+        return 1, 1
+    if version != 2:
+        raise ValueError("Unsupported shard layout version")
+    users = _dimension(layout, "num_tx")
+    antennas = _dimension(layout, "num_rx_ant")
+    if users not in (1, 2) or antennas not in (1, 2, 4):
+        raise ValueError("Unsupported multi-user shard topology")
+    return users, antennas
+
+
 def observations(path, layout, layout_id=None):
-    require_legacy_layout(layout.get("layout_version", 1), "Observation shards", _MU_SUPPORT)
     value = load_npz(path, fields={"frame_ids", "layout_id", "y", "no"},
                      field_error="Observation shards contain only frame IDs, layout, Y and noise")
     ids, y, no = value["frame_ids"], value["y"], value["no"]
+    if layout.get("layout_version") == 2:
+        if layout_id is not None and layout_id != layout.get("layout_id"):
+            raise ValueError("Observation layout mismatch")
+        layout_id = layout["layout_id"]
     if value["layout_id"].ndim or (layout_id is not None and value["layout_id"].item() != layout_id):
         raise ValueError("Observation layout mismatch")
     if ids.dtype != np.int64 or ids.ndim != 1 or len(np.unique(ids)) != len(ids):
         raise ValueError("Frame IDs must be unique int64 values")
-    shape = (len(ids), 1, 1, _dimension(layout, "num_ofdm_symbols"), _dimension(layout, "fft_size"))
+    _, antennas = _topology(layout)
+    shape = (len(ids), 1, antennas, _dimension(layout, "num_ofdm_symbols"), _dimension(layout, "fft_size"))
     if y.dtype != np.complex64 or y.shape != shape:
         raise ValueError(f"Expected complex64 Y with shape {shape}")
     if no.dtype != np.float32 or no.shape != (len(ids),) or not (no > 0).all():
@@ -123,27 +142,27 @@ def observations(path, layout, layout_id=None):
 
 
 def labels(path, ids, layout):
-    require_legacy_layout(layout.get("layout_version", 1), "Label shards", _MU_SUPPORT)
     value = load_npz(path, fields={"frame_ids", "tb_bits", "mapper_bits"}, field_error="Unexpected label fields")
     if value["frame_ids"].dtype != np.int64 or not np.array_equal(value["frame_ids"], ids):
         raise ValueError("Labels and observations have different frame IDs")
+    users, _ = _topology(layout)
     for key, field in (("tb_bits", "tb_size"), ("mapper_bits", "num_coded_bits")):
         bits = value[key]
-        shape = (len(ids), 1, _dimension(layout, field))
+        shape = (len(ids), users, _dimension(layout, field))
         if bits.dtype != np.uint8 or bits.shape != shape or not (bits <= 1).all():
             raise ValueError(f"Invalid {key}")
     return value
 
 
 def predictions(path, ids, layout, layout_id):
-    require_legacy_layout(layout.get("layout_version", 1), "Prediction shards",
-                          "Multi-user prediction replay is planned for M5.")
     value = load_npz(path, fields={"frame_ids", "layout_id", "llr"}, field_error="Unexpected prediction fields")
     if (value["frame_ids"].dtype != np.int64 or not np.array_equal(value["frame_ids"], ids)
-            or value["layout_id"].ndim or value["layout_id"].item() != layout_id):
+            or value["layout_id"].ndim or value["layout_id"].item() != layout_id
+            or (layout.get("layout_version") == 2 and layout_id != layout.get("layout_id"))):
         raise ValueError("Predictions do not match observations")
     llr = value["llr"]
-    shape = (len(ids), 1, _dimension(layout, "num_coded_bits"))
+    users, _ = _topology(layout)
+    shape = (len(ids), users, _dimension(layout, "num_coded_bits"))
     if llr.dtype != np.float32 or llr.shape != shape or not np.isfinite(llr).all():
         raise ValueError(f"Expected finite float32 LLR with shape {shape}")
     return value
@@ -155,21 +174,47 @@ def require_legacy_manifest(manifest, consumer, support):
         require_legacy_layout(section.get("layout_version", 1), consumer, support)
 
 
-def read_manifest(path, *, consumer="Dataset shards", support=_MU_SUPPORT):
+def validate_manifest_layout(manifest):
+    if manifest.get("schema_version") == SCHEMA:
+        require_legacy_manifest(manifest, "Dataset schema 1", "Schema 2 is required for multi-user data.")
+        return
+    from ..config.loader import link_from_dataset
+    layout = manifest["layout"]
+    topology = _topology(layout)
+    identity = manifest["identity"]
+    fields = {field: layout.get(field) for field in MU_LAYOUT_FIELDS}
+    if (fields["layout_version"] != 2 or not isinstance(fields["layout_id"], str)
+            or any(manifest.get(field) != value for field, value in fields.items())
+            or identity.get("layout") != fields or not identity.get("channel_model")
+            or identity.get("system_config") != manifest["system_config"]):
+        raise ValueError("Multi-user dataset layout identity differs")
+    config = link_from_dataset(manifest["system_config"])
+    s = config.system
+    ue_table = json.loads(json.dumps([asdict(ue) for ue in config.ue_table]))
+    if (s.layout_version != 2 or (s.num_tx, s.num_rx_ant) != topology or fields["ue_table"] != ue_table
+            or tuple(layout.get(key) for key in ("num_ofdm_symbols", "fft_size", "tb_size", "num_coded_bits"))
+            != (14, 48, 848, 1248)):
+        raise ValueError("Multi-user dataset layout or ordered UE table differs from the link configuration")
+
+
+def read_manifest(path, *, consumer=None, support=None):
     manifest = read_json(Path(path) / "manifest.json")
-    require_legacy_manifest(manifest, consumer, support)
-    if manifest.get("schema_version") != SCHEMA or manifest.get("status") != "completed":
+    if consumer is not None:
+        require_legacy_manifest(manifest, consumer, support)
+    if manifest.get("schema_version") not in (SCHEMA, MU_SCHEMA) or manifest.get("status") != "completed":
         raise ValueError(f"Incomplete/unsupported dataset: {path}")
+    validate_manifest_layout(manifest)
     sizes = [entry["frames"] for entry in manifest["shards"]]
     if not sizes or any(type(size) is not int or size <= 0 for size in sizes) or sum(sizes) != manifest["frames"]:
         raise ValueError("Dataset frame count differs")
     for field in ("num_ofdm_symbols", "fft_size", "tb_size", "num_coded_bits"):
         _dimension(manifest["layout"], field)
+    if manifest["schema_version"] == MU_SCHEMA:
+        verify_file(path, manifest["layout_file"], manifest["layout_sha256"])
     return manifest
 
 
 def read_shard(path, manifest, shard, with_labels=False):
-    require_legacy_manifest(manifest, "Dataset shards", _MU_SUPPORT)
     p = verify_file(path, shard["observations"], shard["observation_sha256"])
     obs = observations(p, manifest["layout"], manifest["layout_id"])
     if len(obs["frame_ids"]) != shard["frames"]:

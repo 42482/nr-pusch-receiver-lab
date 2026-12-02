@@ -47,6 +47,11 @@ class TrainOptions(StageConfig):
     def from_experiment(cls, experiment: Experiment, stage: str, seed: int, *,
                         overfit=False, **overrides):
         require_legacy_training(experiment, stage)
+        return cls.for_data(experiment, stage, seed, overfit=overfit, **overrides)
+
+    @classmethod
+    def for_data(cls, experiment: Experiment, stage: str, seed: int, *, overfit=False, **overrides):
+        """Resolve the simulation schedule without constructing a receiver."""
         training = experiment.training
         if training is None or stage not in training.stages:
             raise ValueError(f"Experiment {experiment.label!r} has no stage {stage!r}")

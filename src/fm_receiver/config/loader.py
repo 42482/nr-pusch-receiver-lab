@@ -3,7 +3,6 @@
 from dataclasses import fields, replace
 from os.path import abspath
 from pathlib import Path
-import tomllib
 from typing import get_args, get_origin
 
 from .profiles import validate_profile
@@ -55,6 +54,8 @@ def _section(cls, values, **nested):
 
 
 def _read(path):
+    import tomllib
+
     with path.open("rb") as stream:
         return tomllib.load(stream)
 
@@ -156,7 +157,7 @@ def _nrx_experiment(raw, label, link, receiver):
     return Experiment(label, link, receiver, model, training, source, data, evaluation)
 
 
-def load_experiment(path: str | Path) -> tuple[Experiment, tuple[Path, ...]]:
+def load_experiment(path: str | Path, *, for_dataset_export=False) -> tuple[Experiment, tuple[Path, ...]]:
     """Load the experiment and the system it references."""
     path = _toml_path(path)
     nrx_sections = {"source", "data", "evaluation"}
@@ -169,7 +170,8 @@ def load_experiment(path: str | Path) -> tuple[Experiment, tuple[Path, ...]]:
     link = _validate_link(replace(link, runtime=_section(RuntimeConfig, raw.get("runtime", {}))))
     receiver = _section(ReceiverConfig, raw.get("receiver", {}))
     if receiver.kind == "nrx":
-        require_legacy_layout(link.system.layout_version, "NRX", "Multi-user NRX support is planned for M5.")
+        if not for_dataset_export:
+            require_legacy_layout(link.system.layout_version, "NRX", "Multi-user NRX support is planned for M5.")
         return _nrx_experiment(raw, label, link, receiver), (path, source)
     _table(raw, raw.keys() - nrx_sections, "experiment file")
     if receiver.kind == "b0":
@@ -181,7 +183,7 @@ def load_experiment(path: str | Path) -> tuple[Experiment, tuple[Path, ...]]:
     if receiver.kind == "b2":
         require_legacy_layout(link.system.layout_version, "B2/G-ECCT (decoder and joint)",
                               "G-ECCT supports the 1T1R v1 layout only.")
-    else:
+    elif not for_dataset_export:
         require_legacy_layout(link.system.layout_version, "B1", "Multi-user B1 support is planned for M4.")
     model = parse_model_config(raw.get("model", {}))
     if model.outer is None or (model.inner is not None) != (receiver.kind == "b2"):
@@ -205,7 +207,7 @@ def parse_evaluation(raw, **overrides):
 
 
 def link_from_dataset(raw):
-    """Read the legacy system_config stored by the shard protocol."""
+    """Read the system_config stored by the shard protocol."""
     channel = raw["channel"].copy()
     scenario = channel.pop("kind")
     system = {key: raw[key] for key in ("system", "dmrs")}

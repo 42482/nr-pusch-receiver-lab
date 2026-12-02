@@ -5,13 +5,15 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from dataclasses import replace
+from unittest.mock import patch
 
 import torch
 
 from fm_receiver.builders import build_pusch
-from fm_receiver.config import ROUND1_SYSTEM, load_experiment, load_link_config
+from fm_receiver.config import ROUND1_SYSTEM, load_experiment, load_link_config, load_testset
 from fm_receiver.config.loader import link_from_dataset
-from fm_receiver.data import shards
+from fm_receiver.data import datasets, shards
 from fm_receiver.data.datasets import _system_metadata
 from fm_receiver.data.schema import ObservationBatch
 from fm_receiver.e2e_model import E2EModel
@@ -36,6 +38,18 @@ def digest(*tensors):
 
 
 class LegacyReferenceTests(unittest.TestCase):
+    def test_a81daff_schema1_manifest_bytes(self):
+        testset, config, _ = load_testset(ROOT / "configs/testsets/nrx_matched_test.toml")
+        testset = replace(testset, channels=("awgn", "tdl-a"), snr_db=(4.,), frames_per_point=18, shard_frames=16)
+        # Same inputs to the serializer as the a81daff CPU export, including its clock and provenance.
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(datasets, "collect", return_value={"file_hashes": {}, "git_commit": "a81daff"}), \
+                patch.object(datasets.time, "time", return_value=1_700_000_000.0):
+            manifest = datasets.make_testset(testset, config, directory, "cpu", ROOT)
+            self.assertEqual(manifest["schema_version"], 1)
+            self.assertEqual(shards.sha256(Path(directory) / "manifest.json"),
+                             "4662d4f62ae3f9fbc1f5b08b8a61c2d5f3b6ef3710acc5e3aa3b84e779095685")
+
     @torch.inference_mode()
     def test_a81daff_cpu_reference(self):
         reference = shards.read_json(GOLDEN)

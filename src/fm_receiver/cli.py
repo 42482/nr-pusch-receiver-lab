@@ -8,7 +8,7 @@ import sys
 import traceback
 
 from .config import DEFAULT_LINK_CHECK, load_link_config
-from .config.schema import require_legacy_layout
+from .config.schema import CHANNELS, LEGACY_CHANNELS, require_legacy_layout
 from .runtime import prepare_cache, resolve_device, environment_snapshot, seed_all
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,7 +21,7 @@ def _parser(kind):
     parser.add_argument("--seed", type=int, help="Override the evaluation payload/noise seed")
     parser.add_argument("--output", type=Path, help="New run directory; must not already exist")
     parser.add_argument("--batch-size", type=int)
-    parser.add_argument("--channel", choices=("awgn", "tdl-a"))
+    parser.add_argument("--channel", choices=LEGACY_CHANNELS if kind == "evaluate" else CHANNELS)
     if kind == "evaluate":
         parser.add_argument("--scenario", choices=("all", "hello", "passthrough", "awgn", "ofdm-loopback"),
                             default="all")
@@ -86,8 +86,6 @@ def _run(kind, argv=None):
         config = _overrides(requested, args, kind)
         if kind == "evaluate":
             require_legacy_layout(config.system.layout_version, "Link checks", "Multi-user evaluation is planned for M3.")
-        else:
-            require_legacy_layout(config.system.layout_version, "Sample export", "Multi-user datasets are planned for M2.")
         if args.output:
             from .paths import data_path
             data_path(args.output)

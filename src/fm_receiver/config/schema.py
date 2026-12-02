@@ -4,7 +4,8 @@ from dataclasses import asdict, dataclass, field, replace
 import math
 
 
-CHANNELS = ("awgn", "tdl-a")
+LEGACY_CHANNELS = ("awgn", "tdl-a")
+CHANNELS = (*LEGACY_CHANNELS, "double-tdl")
 
 
 @dataclass(frozen=True)
@@ -161,13 +162,16 @@ class LinkConfig:
         if self.runtime.cpu_threads <= 0 or min(self.runtime.seed, self.samples.seed) < 0:
             raise ValueError("Invalid thread count or random seed")
         ch = self.tdl
-        if e.channel not in CHANNELS:
-            raise ValueError("link_check.channel must be awgn or tdl-a")
+        channels = CHANNELS if s.layout_version == 2 else LEGACY_CHANNELS
+        if e.channel not in channels:
+            raise ValueError(f"link_check.channel must be {' or '.join(channels)}")
         if any(not math.isfinite(v) or v <= 0 for v in
                (ch.delay_spread_s, ch.carrier_frequency_hz)):
             raise ValueError("Channel delay spread and frequency must be finite and positive")
         if not math.isfinite(ch.speed_mps) or ch.speed_mps < 0 or ch.spec_version != "19.2":
             raise ValueError("Invalid channel speed or unsupported TDL specification")
+        if s.layout_version == 2 and not ch.normalize:
+            raise ValueError("layout_version=2 requires per-link TDL normalization")
         return self
 
     def _validate_v2(self):
