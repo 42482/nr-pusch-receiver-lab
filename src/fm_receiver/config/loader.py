@@ -204,6 +204,7 @@ def load_testset(path: str | Path) -> tuple[TestsetConfig, LinkConfig, tuple[Pat
     raw = _read(path)
     testset = _section(TestsetConfig, raw, evaluation=parse_evaluation(raw.get("evaluation", {})))
     link, source = _included_system(path, raw)
+    testset.validate_layout(link.system.layout_version)
     return testset.validate(), _validate_link(link), (path, source)
 
 

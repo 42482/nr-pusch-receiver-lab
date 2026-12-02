@@ -11,7 +11,7 @@ from sionna.phy.ofdm import OFDMModulator, OFDMDemodulator
 from .artifacts import plot_awgn, write_json
 from .metrics import ErrorCounts, ue_labels
 from ..channels import esn0_to_no
-from ..config.schema import CHANNELS, require_legacy_layout
+from ..config.schema import LEGACY_CHANNELS, require_legacy_layout
 from ..data.schema import ObservationBatch, ReceiverResult
 from ..e2e_model import E2EModel
 from ..runtime import seed_all
@@ -192,7 +192,10 @@ def evaluate(config, device, run, scenario="all"):
         else:
             run.log(f"Passthrough: {counts.block_errors}/{counts.total_blocks} TB errors in the rank-deficient link")
     if multi_user and scenario in ("all", "awgn"):
-        channels = CHANNELS if scenario == "all" else (config.link_check.channel,)
+        channel = config.link_check.channel
+        channels = (*LEGACY_CHANNELS, "double-tdl") if scenario == "all" else (channel,)
+        if channel not in channels:
+            channels += (channel,)
         _mu_sweeps(config, device, run, channels, ue_table, rows)
     elif scenario in ("all", "awgn"):
         for index, snr in enumerate(config.link_check.snr_db):

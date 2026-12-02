@@ -2,13 +2,16 @@
 
 from dataclasses import dataclass
 import numpy as np
-from sionna.phy.nr import PUSCHConfig, PUSCHTransmitter, PUSCHReceiver, PUSCHLSChannelEstimator
+import torch
+from sionna.phy.nr import (PUSCHConfig, PUSCHTransmitter, PUSCHReceiver, PUSCHLSChannelEstimator,
+                           PUSCHLMMSEChannelEstimator)
 from sionna.phy.mimo import StreamManagement
 from sionna.phy.ofdm import EPDetector, KBestDetector, LinearDetector
 
 from .config import LinkConfig
+from .channel_stats import load_channel_stats, robust_covariances
 from .decoders.tb import build_tb_decoder
-from .receivers.baseline import BaselineReceiver
+from .receivers.baseline import BaselineReceiver, GenieReceiver
 from .sionna_adapter import PuschAdapter, require_sionna_version
 
 
@@ -17,6 +20,7 @@ class PuschComponents:
     adapter: PuschAdapter
     receiver: BaselineReceiver
     default_receiver: PUSCHReceiver
+    stream_management: StreamManagement
 
 
 def build_pusch(config: LinkConfig, device: str) -> PuschComponents:
@@ -66,7 +70,7 @@ def build_pusch(config: LinkConfig, device: str) -> PuschComponents:
     rx = PUSCHReceiver(tx, channel_estimator=est, mimo_detector=detector, tb_decoder=decoder,
                        return_tb_crc_status=True, precision=r.precision, device=device)
     default = PUSCHReceiver(tx, return_tb_crc_status=True, precision=r.precision, device=device)
-    return PuschComponents(adapter, BaselineReceiver(rx, est, decoder, adapter.layout_id), default)
+    return PuschComponents(adapter, BaselineReceiver(rx, est, decoder, adapter.layout_id), default, streams)
 
 
 def _build_pusch_v2(config, device):
@@ -118,16 +122,16 @@ def _build_pusch_v2(config, device):
     default = PUSCHReceiver(tx, return_tb_crc_status=True, precision=r.precision, device=device)
     rx_grid_shape = (1, s.num_rx_ant, s.num_ofdm_symbols, tx.resource_grid.fft_size)
     return PuschComponents(adapter, BaselineReceiver(rx, est, decoder, adapter.layout_id,
-                                                     rx_grid_shape=rx_grid_shape), default)
+                                                     rx_grid_shape=rx_grid_shape), default, streams)
 
 
-def build_kbest_receiver(components: PuschComponents) -> BaselineReceiver:
+def build_kbest_receiver(components: PuschComponents, *, channel_estimator=None) -> BaselineReceiver:
     """K-best with a full QPSK list and the shared LS/BP20 chain."""
     users = components.adapter.num_tx
     if components.adapter.num_rx_ant < users:
         raise ValueError("K-best requires at least as many receive antennas as UEs")
     return _build_reference_receiver(components, KBestDetector, num_streams=users,
-                                     k=4**users, constellation_type="qam")
+                                     k=4**users, constellation_type="qam", channel_estimator=channel_estimator)
 
 
 def build_ep_receiver(components: PuschComponents) -> BaselineReceiver:
@@ -135,16 +139,49 @@ def build_ep_receiver(components: PuschComponents) -> BaselineReceiver:
     return _build_reference_receiver(components, EPDetector, l=10, beta=0.9)
 
 
-def _build_reference_receiver(components, detector_type, **options):
+def build_classical_receiver(components, ce, det, *, stats=None, stats_sha256=None):
+    adapter, baseline = components.adapter, components.receiver
+    if adapter.layout_version != 2:
+        raise ValueError("Receiver classical requires layout_version=2")
+    if ce == "ls" and det == "lmmse":
+        return baseline
+    estimator = None
+    if ce == "genie":
+        estimator = "perfect"
+    elif ce in ("lmmse-robust", "lmmse-stats"):
+        tx = adapter.transmitter
+        dmrs = adapter.pusch_config.dmrs
+        rf, rt = (robust_covariances(adapter.resource_grid) if ce == "lmmse-robust" else
+                  load_channel_stats(stats, adapter.layout_id, expected_sha256=stats_sha256))
+        estimator = PUSCHLMMSEChannelEstimator(
+            adapter.resource_grid, dmrs.length, dmrs.additional_position, dmrs.num_cdm_groups_without_data,
+            cov_mat_time=torch.as_tensor(rt, device=tx.device), cov_mat_freq=torch.as_tensor(rf, device=tx.device),
+            order="f-t", precision=tx.precision, device=tx.device)
+    elif ce != "ls":
+        raise ValueError(f"Unknown classical channel estimator: {ce}")
+    if det == "kbest":
+        return build_kbest_receiver(components, channel_estimator=estimator)
+    if det == "lmmse":
+        return _build_reference_receiver(components, LinearDetector, equalizer="lmmse", demapping_method="maxlog",
+                                         constellation_type="qam", channel_estimator=estimator)
+    raise ValueError(f"Unknown classical detector: {det}")
+
+
+def _build_reference_receiver(components, detector_type, *, channel_estimator=None, **options):
     adapter, baseline = components.adapter, components.receiver
     tx = adapter.transmitter
-    streams = StreamManagement(np.ones((1, adapter.num_tx), dtype=bool), 1)
+    streams = components.stream_management
+    if channel_estimator is None:
+        channel_estimator = baseline.channel_estimator
     kwargs = dict(precision=tx.precision, device=tx.device)
     detector = detector_type(output="bit", resource_grid=adapter.resource_grid,
                              stream_management=streams, num_bits_per_symbol=2,
                              hard_out=False, **options, **kwargs)
-    rx = PUSCHReceiver(tx, channel_estimator=baseline.channel_estimator, stream_management=streams,
+    rx = PUSCHReceiver(tx, channel_estimator=channel_estimator, stream_management=streams,
                        mimo_detector=detector, tb_decoder=baseline.decoder,
                        return_tb_crc_status=True, **kwargs)
-    return BaselineReceiver(rx, baseline.channel_estimator, baseline.decoder, adapter.layout_id,
+    if channel_estimator == "perfect":
+        return GenieReceiver(rx, baseline.decoder, adapter.layout_id, rx_grid_shape=baseline.rx_grid_shape,
+                             num_tx=adapter.num_tx)
+    return BaselineReceiver(rx, channel_estimator, baseline.decoder, adapter.layout_id,
                             rx_grid_shape=baseline.rx_grid_shape)

@@ -1,10 +1,9 @@
 """Run receivers on a shared, persisted dataset and measure paired error counts."""
 
 from collections import defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 import hashlib
 from pathlib import Path
-import re
 
 import numpy as np
 import torch
@@ -19,38 +18,13 @@ from ..data.datasets import select_points
 from ..data.schema import ObservationBatch
 from ..paths import output_path
 from ..provenance import collect
-from ..receivers.registry import build_receiver, check_receiver_layout
+from ..receivers.registry import RECEIVER_REFERENCES, ReceiverSpec as ReceiverSpec
+from ..receivers.registry import build_receiver, check_receiver_layout, parse_receiver as parse_receiver
 from ..runtime import resolve_device, seed_all
 
 BATCH_SIZE = 16
-_OPTIONS = {"b0": None, "kbest": None, "ep": None, "b1": "checkpoint", "b2": "checkpoint",
-            "decoder": "checkpoint", "nrx": "predictions"}
 _FRAME_FIELDS = {"tb_error": np.dtype(bool), "crc_ok": np.dtype(bool), "bit_errors": np.dtype(np.int32)}
 _COUNTS = ("total_blocks", "total_bits", "block_errors", "bit_errors", "crc_failures")
-
-
-@dataclass(frozen=True)
-class ReceiverSpec:
-    name: str
-    kind: str
-    reference: str | None = None
-    checkpoint_sha256: str | None = None
-
-
-def parse_receiver(value):
-    name, sep, description = value.partition("=")
-    kind, separator, options = description.partition(":")
-    if not sep or not name or not re.fullmatch(r"[\w.-]+", name) or kind not in _OPTIONS:
-        raise ValueError(f"Expected receiver NAME=KIND[:key=value,...]: {value}")
-    key = _OPTIONS[kind]
-    option, equals, reference = options.partition("=")
-    if key is None:
-        if separator:
-            raise ValueError(f"Receiver {kind} takes no options")
-        return ReceiverSpec(name, kind)
-    if not separator or option != key or not equals or not reference.strip() or "," in reference:
-        raise ValueError(f"Receiver {kind} requires exactly one {key}=value option")
-    return ReceiverSpec(name, kind, reference)
 
 
 def _prediction_entries(path, dataset_sha256, manifest):
@@ -75,13 +49,15 @@ def _digest_update(digest, y, bits):
     digest.update(bits.astype(np.float32).tobytes())
 
 
-def _point_batches(directory, entries, manifest, replay_sources, components, all_ids, shard_digest):
+def _point_batches(directory, entries, manifest, replay_sources, components, all_ids, shard_digest,
+                   *, perfect_csi=False):
     parts, remaining = [], BATCH_SIZE
     layout, layout_id = manifest["layout"], manifest["layout_id"]
     multi_user = layout.get("layout_version") == 2
     for entry in entries:
         obs, truth = shards.read_shard(directory, manifest, entry, with_labels=True)
         ids, y, no, tb = obs["frame_ids"], obs["y"], obs["no"], truth["tb_bits"]
+        csi = shards.read_channel_shard(directory, manifest, entry, obs) if perfect_csi else None
         if not all_ids.isdisjoint(ids.tolist()):
             raise ValueError("Repeated frame IDs across shards")
         all_ids.update(ids.tolist())
@@ -107,7 +83,8 @@ def _point_batches(directory, entries, manifest, replay_sources, components, all
                     raise ValueError(f"TB and Mapper labels differ in configured UE order: {entry['labels']}")
             last_noise_batch = (stop + (BATCH_SIZE - 1 if stop == len(ids) else 0)) // BATCH_SIZE
             noise = entry.get("noise_batches", ())[start // BATCH_SIZE:last_noise_batch]
-            parts.append((entry, (ids[part], y[part], no[part], tb[part]), replays, noise))
+            parts.append((entry, (ids[part], y[part], no[part], tb[part]), replays, noise,
+                          csi[part] if perfect_csi else None))
             remaining -= stop - start
             start = stop
             if remaining == 0:
@@ -242,7 +219,16 @@ def read_per_frame(output, entry, rows, tb_size, *, ue_table=None):
     return arrays
 
 
-def _resume_per_frame(output, manifest, selected, names):
+def _record_channel_read(reads, entry, ids):
+    record = entry["csi"]
+    part = reads.setdefault(record["path"], {"path": record["path"], "sha256": record["sha256"],
+                            "observation_sha256": entry["observation_sha256"],
+                            "first_frame_id": int(ids[0]), "frames": 0})
+    part["last_frame_id"] = int(ids[-1])
+    part["frames"] += len(ids)
+
+
+def _resume_per_frame(output, manifest, selected, names, *, channel_source=None):
     ue_table = mu_layout(manifest).get("ue_table")
     entries = manifest.get("per_frame")
     if not isinstance(entries, list):
@@ -258,6 +244,7 @@ def _resume_per_frame(output, manifest, selected, names):
             if point in committed:
                 rows_by_point[point].append(row)
     rows, all_ids = [], set()
+    channel_reads = []
     for point, entry in zip(selected, entries):
         point_rows = rows_by_point[point]
         overall = point_rows if ue_table is None else [row for row in point_rows if row.get("ue") is None]
@@ -269,11 +256,31 @@ def _resume_per_frame(output, manifest, selected, names):
             raise ValueError("Repeated frame IDs across completed points")
         all_ids.update(ids)
         rows.extend(point_rows)
-    return entries, rows, all_ids
+        if channel_source is not None:
+            directory, dataset, grouped = channel_source
+            reads = {}
+            start = 0
+            for shard in grouped[point]:
+                if start == len(ids):
+                    break
+                obs, _ = shards.read_shard(directory, dataset, shard)
+                shards.read_channel_shard(directory, dataset, shard, obs)
+                consumed = obs["frame_ids"][:len(ids) - start]
+                end = start + len(consumed)
+                if not np.array_equal(consumed, arrays["frame_ids"][start:end]):
+                    raise ValueError("Committed evaluation frame IDs differ from the channel shard")
+                _record_channel_read(reads, shard, consumed)
+                start = end
+            if start != len(ids):
+                raise ValueError("Committed evaluation frames exceed channel shard coverage")
+            channel_reads.append({"channel": point[0], "snr_db": point[1], "shards": list(reads.values())})
+    if channel_source is not None and manifest.get("channel_reads") != channel_reads:
+        raise ValueError("Evaluation restart channel reads differ from committed points")
+    return entries, rows, all_ids, channel_reads
 
 
 def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, observation_digest, on_result,
-                    frame_arrays, multi_user=False):
+                    frame_arrays, multi_user=False, *, genie_names=(), channel_reads=None):
     counts = {name: ErrorCounts() for name in names}
     total = 0
     for parts in batches:
@@ -290,14 +297,20 @@ def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, 
         target = torch.from_numpy(tb).to(device)
         if frame_arrays is not None:
             frame_arrays["frame_ids"].append(ids)
+        if genie_names:
+            csi_parts = [part[4] for part in parts]
+            csi = csi_parts[0] if len(csi_parts) == 1 else np.concatenate(csi_parts)
+            csi = torch.from_numpy(csi).to(device)
         for name, receiver in receivers.items():
-            result = receiver(batch)
+            result = receiver.infer_genie(batch, csi) if name in genie_names else receiver(batch)
             counts[name].update(target, result, track_ues=multi_user)
             if frame_arrays is not None:
                 _record_frames(frame_arrays, name, target, result, multi_user)
         start = 0
-        for entry, (part_ids, _, _, _), replays, noise in parts:
+        for entry, (part_ids, _, _, _), replays, noise, _ in parts:
             end = start + len(part_ids)
+            if channel_reads is not None:
+                _record_channel_read(channel_reads, entry, part_ids)
             if replays:
                 part = slice(start, end)
                 observation = batch if len(parts) == 1 else ObservationBatch(
@@ -347,6 +360,7 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
     specs = [parse_receiver(spec) if isinstance(spec, str) else spec for spec in specs]
     if not specs or len({spec.name for spec in specs}) != len(specs):
         raise ValueError("Provide at least one receiver with a unique name")
+    genie_names = {spec.name for spec in specs if spec.perfect_csi}
     columns = dict(columns or {})
     reserved = {"receiver", "kind", "channel", "snr_db", "input_sha256", "observation_sha256", *ErrorCounts().to_dict(),
                 *wilson95(0, 1)}
@@ -360,7 +374,7 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
         check_receiver_layout(spec.kind, layout.get("layout_version", 1),
                               num_tx=layout.get("num_tx", 1), num_rx_ant=layout.get("num_rx_ant", 1))
         record = records[spec.name] = {"kind": spec.kind, "reference": spec.reference}
-        key = _OPTIONS[spec.kind]
+        key = RECEIVER_REFERENCES[spec.kind]
         if key is not None:
             predictions = spec.kind == "nrx"
             path, actual = resolve_artifact(spec.reference, artifact_root or root, predictions=predictions)
@@ -371,16 +385,30 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
             record.update({key: str(path), "sha256": actual})
             if predictions:
                 replay_sources[spec.name] = (path, _prediction_entries(path, dataset_sha256, metadata))
+        if spec.kind == "classical":
+            record.update(ce=spec.ce, det=spec.det, perfect_csi=spec.perfect_csi)
+            if spec.stats is not None:
+                path, actual = resolve_artifact(str(spec.stats), artifact_root or root)
+                if spec.stats_sha256 is not None and spec.stats_sha256 != actual:
+                    raise ValueError(f"Channel statistics SHA256 mismatch: {path}")
+                record.update(stats=str(path), stats_sha256=actual)
 
     config = link_from_dataset(metadata["system_config"])
     device = resolve_device(device or config.runtime.device)
     provenance = collect(root)
     hashes = provenance["file_hashes"]
     identity = {"dataset_sha256": dataset_sha256, "device": device, "batch_size": BATCH_SIZE,
-                "receivers": {name: {key: record[key] for key in ("kind", "sha256") if key in record}
+                "receivers": {name: {key: record[key] for key in (
+                    "kind", "sha256", "ce", "det", "stats_sha256", "perfect_csi") if key in record}
                               for name, record in records.items()},
                 "receiver_order": list(records), "evaluation": asdict(rule), "columns": columns,
                 "points": [list(point) for point in selected], "source_hashes": hashes, **layout}
+    csi_identity = {}
+    if any(spec.kind == "classical" for spec in specs):
+        csi_identity["perfect_csi"] = bool(genie_names)
+    if genie_names:
+        csi_identity["channel_index_sha256"] = shards.read_channel_index(directory, metadata)
+    identity.update(csi_identity)
     if per_frame:
         identity["per_frame"] = True
     output.mkdir(parents=True, exist_ok=resume)
@@ -390,9 +418,11 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
         previous = previous_manifest["identity"] if previous_manifest is not None else {}
         if previous and {k: v for k, v in previous.items() if k != "checkpoint_provenance"} != identity:
             raise ValueError("Evaluation restart requires identical inputs/source/checkpoints")
-        entries, rows, all_ids = [], [], set()
+        entries, rows, all_ids, channel_reads = [], [], set(), []
         if per_frame and previous_manifest is not None:
-            entries, rows, all_ids = _resume_per_frame(output, previous_manifest, selected, records)
+            entries, rows, all_ids, channel_reads = _resume_per_frame(
+                output, previous_manifest, selected, records,
+                channel_source=(directory, metadata, grouped) if genie_names else None)
         seed_all(config.runtime.seed, device, config.runtime.cpu_threads)
         components = build_pusch(config, device)
         layout_id = metadata["layout_id"]
@@ -400,10 +430,15 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
             raise ValueError("Dataset resource layout mismatch")
         if multi_user:
             _check_layout(directory, metadata, components.adapter)
-        receivers = {spec.name: build_receiver(spec.kind, components, checkpoint=sources.get(spec.name),
-                                               checkpoint_sha256=records[spec.name].get("sha256"),
-                                               device=device, hashes=provenance["file_hashes"])
-                     for spec in specs if spec.kind != "nrx"}
+        receivers = {}
+        for spec in specs:
+            record = records[spec.name]
+            if spec.kind == "classical":
+                receivers[spec.name] = build_receiver(spec.kind, components, ce=spec.ce, det=spec.det,
+                                                      stats=record.get("stats"), stats_sha256=record.get("stats_sha256"))
+            elif spec.kind != "nrx":
+                receivers[spec.name] = build_receiver(spec.kind, components, checkpoint=sources.get(spec.name),
+                                                      checkpoint_sha256=record.get("sha256"), device=device, hashes=hashes)
         checkpoint_provenance = {name: receiver.checkpoint_provenance
                                  for name, receiver in receivers.items() if name in sources}
         if previous.get("checkpoint_provenance", checkpoint_provenance) != checkpoint_provenance:
@@ -416,7 +451,9 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
                                 "frames": sum(entry["frames"] for entry in grouped[channel, snr])}
                                for channel, snr in selected],
                     "tb_size": metadata["layout"]["tb_size"], "provenance": provenance,
-                    "paired_observations": True, "restarted_from_beginning": resume, **layout}
+                    "paired_observations": True, "restarted_from_beginning": resume, **layout, **csi_identity}
+        if genie_names:
+            manifest["channel_reads"] = channel_reads
         if multi_user and (rule.stop == "adaptive" or metadata.get("diagnostic") or metadata.get("formal") is False):
             manifest.update(diagnostic=True, formal=False)
         if per_frame:
@@ -427,10 +464,13 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
             for index, (channel, snr) in enumerate(selected[len(entries):], start=len(entries)):
                 input_digest, observation_digest = hashlib.sha256(), hashlib.sha256()
                 batches = _point_batches(directory, grouped[channel, snr], metadata, replay_sources, components,
-                                         all_ids, input_digest if rule.digest == "shard" else None)
+                                         all_ids, input_digest if rule.digest == "shard" else None,
+                                         perfect_csi=bool(genie_names))
                 frame_arrays = defaultdict(list) if per_frame else None
+                reads = {} if genie_names else None
                 counts = _evaluate_point(batches, device, layout_id, records, receivers, rule,
-                                         input_digest, observation_digest, on_result, frame_arrays, multi_user)
+                                         input_digest, observation_digest, on_result, frame_arrays, multi_user,
+                                         genie_names=genie_names, channel_reads=reads)
                 point_rows = [{"receiver": name, "kind": records[name]["kind"], "channel": channel,
                                "snr_db": snr, "input_sha256": input_digest.hexdigest(),
                                "observation_sha256": observation_digest.hexdigest(), **row, **columns}
@@ -451,6 +491,8 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
                                      observation_sha256=observation_digest.hexdigest())
                 rows.extend(point_rows)
                 shards.write_json(output / "metrics.json", rows)
+                if genie_names:
+                    channel_reads.append({"channel": channel, "snr_db": snr, "shards": list(reads.values())})
                 if per_frame:
                     # Publishing the index commits the point. A crash before this can leave an uncommitted
                     # file or metric rows, which the next attempt overwrites.

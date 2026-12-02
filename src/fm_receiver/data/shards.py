@@ -17,6 +17,7 @@ from ..paths import require_empty_output
 SCHEMA = 1
 MU_SCHEMA = 2
 MU_LAYOUT_FIELDS = ("layout_version", "num_tx", "num_rx_ant", "ue_table", "layout_id")
+CHANNEL_INDEX_PATH = "channels/index.json"
 
 
 def read_json(path):
@@ -224,6 +225,75 @@ def read_shard(path, manifest, shard, with_labels=False):
         p = verify_file(path, shard["labels"], shard["label_sha256"])
         truth = labels(p, obs["frame_ids"], manifest["layout"])
     return obs, truth
+
+
+def channel_path(shard):
+    return f"channels/{Path(shard['observations']).name.removesuffix('.obs.npz')}.npz"
+
+
+def _channel_record(shard):
+    record = shard.get("csi")
+    if (not isinstance(record, dict) or record.get("path") != channel_path(shard)
+            or not isinstance(record.get("sha256"), str)
+            or any(type(record.get(key)) is not int for key in ("first_frame_id", "last_frame_id"))
+            or record["first_frame_id"] < 0 or record["last_frame_id"] < record["first_frame_id"]):
+        raise ValueError(f"Missing or invalid channel record for {shard['observations']}")
+    return record
+
+
+def channel_index(manifest):
+    records = []
+    for shard in manifest["shards"]:
+        record = _channel_record(shard)
+        if records and record["first_frame_id"] <= records[-1]["last_frame_id"]:
+            raise ValueError("Channel index frame IDs must be strictly increasing across shards")
+        records.append({key: shard[key] for key in ("observations", "observation_sha256", "frames")} | record)
+    return {"schema_version": 1, "layout_id": manifest["layout_id"], "ue_table": manifest["ue_table"],
+            "shards": records}
+
+
+def _verify_channel_file(directory, path, digest):
+    try:
+        return verify_file(directory, path, digest)
+    except FileNotFoundError as exc:
+        raise ValueError(f"Missing channel file: {path}") from exc
+
+
+def read_channel_index(directory, manifest):
+    record = manifest.get("channel_index")
+    if (manifest.get("schema_version") != MU_SCHEMA or not isinstance(record, dict)
+            or record.get("path") != CHANNEL_INDEX_PATH or not isinstance(record.get("sha256"), str)):
+        raise ValueError("Genie evaluation requires a dataset with a channel index (store_channel = true)")
+    path = _verify_channel_file(directory, record["path"], record["sha256"])
+    if read_json(path) != channel_index(manifest):
+        raise ValueError("Channel index differs from committed dataset shards or ordered UE layout")
+    return record["sha256"]
+
+
+def channel_ue_table(manifest):
+    return np.asarray(json.dumps(manifest["ue_table"], sort_keys=True, separators=(",", ":")))
+
+
+def read_channel_shard(directory, manifest, shard, obs):
+    record = _channel_record(shard)
+    path = _verify_channel_file(directory, record["path"], record["sha256"])
+    value = load_npz(path, fields={"frame_ids", "layout_id", "ue_table", "observation_sha256", "h_true"},
+                     field_error="Unexpected channel shard fields")
+    ids, h = value["frame_ids"], value["h_true"]
+    if (ids.dtype != np.int64 or ids.shape != (shard["frames"],) or not len(ids)
+            or (ids[1:] <= ids[:-1]).any() or not np.array_equal(ids, obs["frame_ids"])
+            or ids[0] != record["first_frame_id"] or ids[-1] != record["last_frame_id"]):
+        raise ValueError("Channel frame IDs must be strictly increasing and match observations and index")
+    for key, expected in (("layout_id", manifest["layout_id"]), ("ue_table", channel_ue_table(manifest)),
+                          ("observation_sha256", shard["observation_sha256"])):
+        if not np.array_equal(value[key], expected):
+            raise ValueError(f"Channel shard {key} differs from the ordered UE layout or observations")
+    layout = manifest["layout"]
+    users, antennas = _topology(layout)
+    shape = (len(ids), 1, antennas, users, 1, layout["num_ofdm_symbols"], layout["fft_size"])
+    if h.dtype != np.complex64 or h.shape != shape or not np.isfinite(h).all():
+        raise ValueError(f"Expected finite complex64 h_true with shape {shape}")
+    return h
 
 
 def dataset(path, with_labels=False):

@@ -5,7 +5,7 @@ import math
 
 
 LEGACY_CHANNELS = ("awgn", "tdl-a")
-CHANNELS = (*LEGACY_CHANNELS, "double-tdl")
+CHANNELS = (*LEGACY_CHANNELS, "double-tdl", "tdl-c300")
 
 
 @dataclass(frozen=True)
@@ -465,10 +465,13 @@ class TestsetConfig:
     batch_size: int = 16
     shard_frames: int = 1024
     evaluation: EvaluationConfig = field(default_factory=EvaluationConfig)
+    store_channel: bool = False
 
     def validate(self):
         if not self.name.strip():
             raise ValueError("Testset name must be nonempty")
+        if type(self.store_channel) is not bool:
+            raise ValueError("Testset store_channel must be a boolean")
         if (not self.channels or len(set(self.channels)) != len(self.channels)
                 or any(channel not in CHANNELS for channel in self.channels)):
             raise ValueError("Testset channels must be distinct supported channels")
@@ -481,3 +484,10 @@ class TestsetConfig:
             raise ValueError("Testset frame counts must be positive")
         self.evaluation.validate()
         return self
+
+    def validate_layout(self, layout_version):
+        if layout_version == 1:
+            if any(channel not in LEGACY_CHANNELS for channel in self.channels):
+                raise ValueError("The selected testset channel requires layout_version=2")
+            if self.store_channel:
+                raise ValueError("Testset store_channel requires layout_version=2")

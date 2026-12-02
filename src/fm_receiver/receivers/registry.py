@@ -1,7 +1,9 @@
 """Construct receivers by kind and load compatible neural checkpoints."""
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
+import re
 
 from ..config.schema import require_b1_layout, require_legacy_layout, require_nrx_layout
 from ..decoders.tb import bp20_contract
@@ -19,6 +21,69 @@ _NEURAL_STAGES = {"b1": "outer", "b2": "joint", "decoder": "decoder"}
 _LAYOUT_SUPPORT = {
     kind: (f"{kind}/G-ECCT", "G-ECCT supports the 1T1R v1 layout only.") for kind in ("b2", "decoder")
 }
+RECEIVER_REFERENCES = {"b0": None, "kbest": None, "ep": None, "b1": "checkpoint", "b2": "checkpoint",
+                       "decoder": "checkpoint", "nrx": "predictions", "classical": None}
+
+
+def _validate_classical(ce, det, stats, stats_sha256):
+    if ce not in ("ls", "lmmse-robust", "lmmse-stats", "genie") or det not in ("lmmse", "kbest"):
+        raise ValueError("Classical receivers require valid ce and det options")
+    if ce == "lmmse-stats":
+        if not isinstance(stats, (str, Path)) or not str(stats).strip():
+            raise ValueError("lmmse-stats requires stats=<path>")
+        if stats_sha256 is not None and (not isinstance(stats_sha256, str)
+                                        or not re.fullmatch(r"[0-9a-f]{64}", stats_sha256)):
+            raise ValueError("stats_sha256 must be a lowercase SHA256 digest")
+    elif stats is not None or stats_sha256 is not None:
+        raise ValueError("Only lmmse-stats uses a statistics file")
+
+
+@dataclass(frozen=True)
+class ReceiverSpec:
+    name: str
+    kind: str
+    reference: str | None = None
+    checkpoint_sha256: str | None = None
+    ce: str | None = None
+    det: str | None = None
+    stats: str | Path | None = None
+    stats_sha256: str | None = None
+
+    def __post_init__(self):
+        if self.kind == "classical":
+            if self.reference is not None or self.checkpoint_sha256 is not None:
+                raise ValueError("Classical receivers take ce, det and optional statistics options")
+            _validate_classical(self.ce, self.det, self.stats, self.stats_sha256)
+        elif any(option is not None for option in (self.ce, self.det, self.stats, self.stats_sha256)):
+            raise ValueError("CE, detector and statistics options require kind=classical")
+
+    @property
+    def perfect_csi(self):
+        return self.kind == "classical" and self.ce == "genie"
+
+
+def parse_receiver(value):
+    name, sep, description = value.partition("=")
+    kind, separator, options = description.partition(":")
+    if not sep or not name or not re.fullmatch(r"[\w.-]+", name) or kind not in RECEIVER_REFERENCES:
+        raise ValueError(f"Expected receiver NAME=KIND[:key=value,...]: {value}")
+    if kind == "classical":
+        parsed = {}
+        for item in options.split(","):
+            key, equals, option = item.partition("=")
+            if key not in ("ce", "det", "stats", "stats_sha256") or key in parsed or not equals or not option.strip():
+                raise ValueError(f"Invalid classical receiver option: {item!r}")
+            parsed[key] = option
+        return ReceiverSpec(name, kind, **parsed)
+    key = RECEIVER_REFERENCES[kind]
+    option, equals, reference = options.partition("=")
+    if key is None:
+        if separator:
+            raise ValueError(f"Receiver {kind} takes no options")
+        return ReceiverSpec(name, kind)
+    if not separator or option != key or not equals or not reference.strip() or "," in reference:
+        raise ValueError(f"Receiver {kind} requires exactly one {key}=value option")
+    return ReceiverSpec(name, kind, reference)
 
 
 def check_receiver_layout(kind, layout_version, *, num_tx=1, num_rx_ant=1):
@@ -28,7 +93,7 @@ def check_receiver_layout(kind, layout_version, *, num_tx=1, num_rx_ant=1):
         require_nrx_layout(layout_version, num_tx, num_rx_ant)
     if kind in _LAYOUT_SUPPORT:
         require_legacy_layout(layout_version, *_LAYOUT_SUPPORT[kind])
-    if kind in ("kbest", "ep") and layout_version != 2:
+    if kind in ("kbest", "ep", "classical") and layout_version != 2:
         raise ValueError(f"Receiver {kind} requires layout_version=2")
 
 
@@ -58,10 +123,17 @@ def load_networks(checkpoint_path, components, codec, device, *, hashes=None, sh
 
 
 def build_receiver(kind, components, codec=None, *, checkpoint=None, device=None,
-                   nrx_predictions=None, hashes=None, checkpoint_sha256=None):
+                   nrx_predictions=None, hashes=None, checkpoint_sha256=None,
+                   ce=None, det=None, stats=None, stats_sha256=None):
     """Use frame_ids, y, llr and layout_id as NRX replay arguments, plus layout and no for v2."""
     adapter = components.adapter
     check_receiver_layout(kind, adapter.layout_version, num_tx=adapter.num_tx, num_rx_ant=adapter.num_rx_ant)
+    if kind == "classical":
+        from ..builders import build_classical_receiver
+        if checkpoint is not None or checkpoint_sha256 is not None:
+            raise ValueError("Classical receivers do not use neural checkpoints")
+        _validate_classical(ce, det, stats, stats_sha256)
+        return build_classical_receiver(components, ce, det, stats=stats, stats_sha256=stats_sha256)
     if kind in ("b0", "nrx", "kbest", "ep"):
         if checkpoint is not None:
             raise ValueError(f"Receiver kind {kind!r} does not use a neural checkpoint")

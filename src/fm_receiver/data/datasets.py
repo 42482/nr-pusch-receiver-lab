@@ -86,18 +86,28 @@ def _write_shard(output, manifest, entry, batches):
             and manifest["identity"]["batch_size"] == 16):
         # Store the original reductions so a 16-frame evaluation prefix retains round1 noise metrics.
         entry["noise_batches"] = [list(noise_totals(batch.noise)) for batch in batches]
-    shards.read_shard(output, manifest, entry, with_labels=True)
+    obs, _ = shards.read_shard(output, manifest, entry, with_labels=True)
+    if manifest["identity"].get("testset", {}).get("store_channel"):
+        relative = shards.channel_path(entry)
+        channel_path = output / relative
+        h = np.concatenate([batch.h_true.cpu().numpy() for batch in batches])
+        shards.save_npz(channel_path, frame_ids=ids, layout_id=np.asarray(manifest["layout_id"]),
+                        ue_table=shards.channel_ue_table(manifest),
+                        observation_sha256=np.asarray(entry["observation_sha256"]), h_true=h)
+        entry["csi"] = {"path": relative, "sha256": shards.sha256(channel_path),
+                        "first_frame_id": int(ids[0]), "last_frame_id": int(ids[-1])}
+        shards.read_channel_shard(output, manifest, entry, obs)
     return entry
 
 
-def _export(output, model, identity, entries, batches, provenance, **metadata):
+def _export(output, model, identity, entries, batches, provenance, *, scenarios=(), **metadata):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     with shards.writer_lock(output):
-        return _write_dataset(output, model, identity, entries, batches, provenance, metadata)
+        return _write_dataset(output, model, identity, entries, batches, provenance, metadata, scenarios)
 
 
-def _write_dataset(output, model, identity, entries, batches, provenance, metadata):
+def _write_dataset(output, model, identity, entries, batches, provenance, metadata, scenarios):
     path = output / "manifest.json"
     adapter = model.components.adapter
     identity = {**identity, "frames": sum(entry["frames"] for entry in entries),
@@ -108,7 +118,9 @@ def _write_dataset(output, model, identity, entries, batches, provenance, metada
     layout = adapter.metadata()
     layout_identity = {key: layout[key] for key in shards.MU_LAYOUT_FIELDS} if multi_user else {}
     if multi_user:
-        identity.update(layout=layout_identity, channel_model=mu_channel_identity(model.config.tdl, adapter.num_tx))
+        identity.update(layout=layout_identity,
+                        channel_model=mu_channel_identity(model.config.tdl, adapter.num_tx, scenarios=scenarios))
+    store_channel = metadata.get("testset", {}).get("store_channel", False)
     # Normalize tuples before comparing with the JSON representation.
     identity = json.loads(json.dumps(identity))
     if multi_user:
@@ -128,10 +140,14 @@ def _write_dataset(output, model, identity, entries, batches, provenance, metada
                 or manifest["frames"] != identity["frames"]):
             raise ValueError("Dataset restart shard plan differs")
         for entry in existing:
-            shards.read_shard(output, manifest, entry, with_labels=True)
+            obs, _ = shards.read_shard(output, manifest, entry, with_labels=True)
+            if store_channel:
+                shards.read_channel_shard(output, manifest, entry, obs)
         if manifest["status"] == "completed":
             if len(existing) != len(entries):
                 raise ValueError("Completed dataset has missing shards")
+            if store_channel:
+                shards.read_channel_index(output, manifest)
             return manifest
     else:
         layout_path = output / "layout.npz"
@@ -155,6 +171,10 @@ def _write_dataset(output, model, identity, entries, batches, provenance, metada
         shards.write_json(path, manifest)
         print(f"Export {identity['kind']}: {exported}/{manifest['frames']}", flush=True)
     manifest["status"] = "completed"
+    if store_channel:
+        index_path = output / shards.CHANNEL_INDEX_PATH
+        shards.write_json(index_path, shards.channel_index(manifest))
+        manifest["channel_index"] = {"path": shards.CHANNEL_INDEX_PATH, "sha256": shards.sha256(index_path)}
     if multi_user:
         manifest.pop("heartbeat_epoch", None)
     else:
@@ -166,9 +186,8 @@ def _write_dataset(output, model, identity, entries, batches, provenance, metada
 @torch.inference_mode()
 def make_testset(testset, config, output, device, root, *, points=None, diagnostic=False):
     testset.validate()
+    testset.validate_layout(config.system.layout_version)
     multi_user = config.system.layout_version == 2
-    if not multi_user and any(channel not in LEGACY_CHANNELS for channel in testset.channels):
-        raise ValueError("The selected testset channel requires layout_version=2")
     grid = {(channel, snr): (ci * len(testset.snr_db) + si,
                              testset.seed_base + ci * testset.channel_seed_stride + si)
             for ci, channel in enumerate(testset.channels) for si, snr in enumerate(testset.snr_db)}
@@ -205,6 +224,9 @@ def make_testset(testset, config, output, device, root, *, points=None, diagnost
             known = 0
 
     settings = json.loads(json.dumps(asdict(testset)))
+    if not testset.store_channel:
+        # Preserve the identity of historical testsets when the optional input is disabled.
+        del settings["store_channel"]
     legacy_data = {"shard_frames": testset.shard_frames, "test_seed": testset.seed_base,
                    "test_frames_per_point": frames, "channels": testset.channels, "snr_db": testset.snr_db,
                    "snr_definition": "data-symbol Es/N0"}
@@ -213,7 +235,7 @@ def make_testset(testset, config, output, device, root, *, points=None, diagnost
     flags = {"diagnostic": True, "formal": False} if diagnostic else {}
     identity.update(flags)
     return _export(output, model, identity, [entry for entries in plan for entry in entries], batches,
-                   collect(root), testset=settings,
+                   collect(root), testset=settings, scenarios=testset.channels,
                    points=[{"channel": point[0], "snr_db": point[1], "seed": grid[point][1],
                             "first_frame_id": grid[point][0] * frames} for point in selected], **flags)
 
@@ -255,4 +277,5 @@ def export_training(experiment, stage, seed, kind, output, device, root, *, shar
                 "shard_frames": shard_frames, "data": asdict(options), "experiment": experiment.label}
     flags = {"diagnostic": True, "formal": False} if diagnostic else {}
     identity.update(flags)
-    return _export(output, model, identity, list(_entries(frames, shard_size)), batches, collect(root), **flags)
+    return _export(output, model, identity, list(_entries(frames, shard_size)), batches, collect(root),
+                   scenarios=channels, **flags)

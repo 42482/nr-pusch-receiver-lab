@@ -9,7 +9,11 @@ from sionna.phy.channel import AWGN, ApplyOFDMChannel, GenerateOFDMChannel
 from sionna.phy.channel.tr38901 import TDL
 from sionna.phy.utils import complex_normal
 
+from .config.schema import TDLConfig
+
 AWGN_MU_RULE = "unit-modulus negative-sign DFT first U columns; [1,1] for (2,1)"
+MU_TDL_NORMALIZATION = "per frame and UE, mean over antennas and OFDM grid"
+_MU_TDL_SCENARIOS = ("tdl-a", "double-tdl", "tdl-c300")
 _STREAMS_PER_FRAME = 4
 _TDL_NUM_SINUSOIDS = 20
 
@@ -29,15 +33,16 @@ class DoubleTDLLink:
 
 
 DOUBLE_TDL = (DoubleTDLLink("B", 100e-9, 400.), DoubleTDLLink("C", 300e-9, 100.))
+TDL_C300 = TDLConfig(delay_spread_s=300e-9, carrier_frequency_hz=3.5e9, speed_mps=3.0)
 
 
-def mu_channel_identity(config, users):
-    return {
+def mu_channel_identity(config, users, *, scenarios=()):
+    identity = {
         "awgn_mu_h": AWGN_MU_RULE,
         "tdl_a": {"profile": "A", **asdict(config)},
         "double_tdl": [{**asdict(link), "speed_mps": link.speed_mps} for link in DOUBLE_TDL[:users]],
         "tdl_num_sinusoids": _TDL_NUM_SINUSOIDS,
-        "tdl_normalization": "per frame and UE, mean over antennas and OFDM grid",
+        "tdl_normalization": MU_TDL_NORMALIZATION,
         "tdl_spatial_correlation": None,
         "noise": "per RX complex sample, N0=10**(-Es/N0_dB/10); passthrough uses receiver_noise_floor",
         "seed_strategy": {
@@ -49,6 +54,9 @@ def mu_channel_identity(config, users):
             "training_channel_and_snr": "one draw per effective generation batch, seeded by split base + group * batch size",
         },
     }
+    if "tdl-c300" in scenarios:
+        identity["tdl_c300"] = {"profile": "C", **asdict(TDL_C300)}
+    return identity
 
 
 def mu_frame_seeds(data_seed, first_frame_id, batch_size):
@@ -139,8 +147,12 @@ class SoftwareChannel:
                 if self.config is None or not self.config.normalize:
                     raise ValueError("Multi-user TDL-A requires a normalized TDL configuration")
                 profiles = [("A", self.config)] * users
-            else:
+            elif scenario == "double-tdl":
                 profiles = [(link.profile, link) for link in DOUBLE_TDL[:users]]
+            elif scenario == "tdl-c300":
+                profiles = [("C", TDL_C300)] * users
+            else:
+                raise ValueError(f"Unknown multi-user TDL scenario: {scenario}")
             cp_s = rg.cyclic_prefix_length / (rg.fft_size * rg.subcarrier_spacing)
             channels, max_delays = [], []
             for ue, (profile, c) in enumerate(profiles):
@@ -170,12 +182,12 @@ class SoftwareChannel:
             raise ValueError(f"Expected multi-user TX grid [B,{','.join(map(str, shape))}] and one seed per frame")
         if scenario == "passthrough":
             variance = receiver_noise_floor
-        elif scenario in ("awgn", "tdl-a", "double-tdl") and snr_db is not None:
+        elif scenario in ("awgn", *_MU_TDL_SCENARIOS) and snr_db is not None:
             variance = esn0_to_no(snr_db)
         else:
-            raise ValueError("Expected passthrough, awgn, tdl-a or double-tdl with an Es/N0 value")
+            raise ValueError(f"Expected passthrough or {', '.join(('awgn', *_MU_TDL_SCENARIOS))} with an Es/N0 value")
         no = torch.full((len(x),), variance, dtype=torch.float32, device=self.device)
-        if scenario in ("tdl-a", "double-tdl"):
+        if scenario in _MU_TDL_SCENARIOS:
             links = []
             for ue, channel in enumerate(self._tdl_links(scenario)):
                 frames = []

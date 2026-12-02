@@ -18,6 +18,9 @@ class BaselineReceiver:
         self.rx_grid_shape = rx_grid_shape
 
     def __call__(self, observation: ObservationBatch) -> ReceiverResult:
+        return self._infer(observation)
+
+    def _infer(self, observation, csi=None):
         if observation.layout_id != self.layout_id:
             raise ValueError("Observation and receiver resource layouts differ")
         no = observation.no
@@ -41,10 +44,16 @@ class BaselineReceiver:
         def capture_decoder_input(module, args):
             intermediate["llr"] = args[0]
 
-        handles = [self.channel_estimator.register_forward_hook(capture_estimate),
-                   self.decoder.register_forward_pre_hook(capture_decoder_input)]
+        if csi is None:
+            handles = [self.channel_estimator.register_forward_hook(capture_estimate)]
+            inputs = (observation.y, no)
+        else:
+            handles = []
+            intermediate.update(h_hat=csi, err_var=csi.real.new_zeros(1))
+            inputs = (observation.y, no, csi)
+        handles.append(self.decoder.register_forward_pre_hook(capture_decoder_input))
         try:
-            bits, crc = self.receiver(observation.y, no)
+            bits, crc = self.receiver(*inputs)
         finally:
             for handle in handles:
                 handle.remove()
@@ -52,3 +61,20 @@ class BaselineReceiver:
             require_finite(name, value)
         require_finite("decoded bits", bits)
         return ReceiverResult(bits, crc, **intermediate)
+
+
+class GenieReceiver(BaselineReceiver):
+    def __init__(self, receiver, decoder, layout_id, *, rx_grid_shape, num_tx):
+        super().__init__(receiver, "perfect", decoder, layout_id, rx_grid_shape=rx_grid_shape)
+        rx, antennas, symbols, carriers = rx_grid_shape
+        self.csi_grid_shape = (rx, antennas, num_tx, 1, symbols, carriers)
+
+    def __call__(self, observation):
+        raise ValueError("Genie requires infer_genie(observation, csi)")
+
+    def infer_genie(self, observation: ObservationBatch, csi: torch.Tensor) -> ReceiverResult:
+        shape = (len(observation.y), *self.csi_grid_shape)
+        if csi.shape != shape or csi.dtype != torch.complex64 or csi.device != observation.y.device:
+            raise ValueError(f"Expected complex64 CSI with shape {shape} on the observation device")
+        require_finite("perfect CSI", csi)
+        return self._infer(observation, csi)

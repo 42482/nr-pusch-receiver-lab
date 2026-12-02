@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "topology": "u1r4",
+  "layout_id": "ebbabe3d88fc37b1",
+  "channel": {
+    "profile": "A",
+    "delay_spread_s": 1e-07,
+    "carrier_frequency_hz": 3500000000.0,
+    "speed_mps": 3.0,
+    "normalize": true,
+    "spec_version": "19.2"
+  },
+  "normalization": "per frame and UE, mean over antennas and OFDM grid",
+  "device": "cpu",
+  "snr_db": 10.0,
+  "seed_base": 880000000,
+  "data_seed_rule": "seed_base + batch index",
+  "first_frame_id": 0,
+  "batches": 64,
+  "batch_size": 64,
+  "frames": 4096,
+  "link_samples": 16384,
+  "sha256": "34e8adac2840551ff33f2aa3f1dbc131b4593ccdfc5a2d2c9680b985070bf65a",
+  "checks": {
+    "R_f": {
+      "diagonal_mean": 1.0000000049670537,
+      "max_hermitian_error": 0.0,
+      "min_eigenvalue": -2.3521713239189153e-07
+    },
+    "R_t": {
+      "diagonal_mean": 0.9999999957425254,
+      "max_hermitian_error": 0.0,
+      "min_eigenvalue": -9.371399316252902e-08
+    }
+  }
+}
