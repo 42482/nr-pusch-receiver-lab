@@ -15,6 +15,18 @@ from .nrx import NrxReplayReceiver
 
 
 _NEURAL_STAGES = {"b1": "outer", "b2": "joint", "decoder": "decoder"}
+_LAYOUT_SUPPORT = {
+    "b1": ("B1", "Multi-user B1 support is planned for M4."),
+    "nrx": ("NRX", "Multi-user NRX support is planned for M5."),
+    **{kind: (f"{kind}/G-ECCT", "G-ECCT supports the 1T1R v1 layout only.") for kind in ("b2", "decoder")},
+}
+
+
+def check_receiver_layout(kind, layout_version):
+    if kind in _LAYOUT_SUPPORT:
+        require_legacy_layout(layout_version, *_LAYOUT_SUPPORT[kind])
+    if kind in ("kbest", "ep") and layout_version != 2:
+        raise ValueError(f"Receiver {kind} requires layout_version=2")
 
 
 def load_networks(checkpoint_path, components, codec, device, *, hashes=None, sha256=None):
@@ -42,12 +54,16 @@ def load_networks(checkpoint_path, components, codec, device, *, hashes=None, sh
 def build_receiver(kind, components, codec=None, *, checkpoint=None, device=None,
                    nrx_predictions=None, hashes=None, checkpoint_sha256=None):
     """Use frame_ids, y, llr and layout_id as NRX replay arguments."""
-    if kind in ("b0", "nrx"):
+    check_receiver_layout(kind, components.adapter.layout_version)
+    if kind in ("b0", "nrx", "kbest", "ep"):
         if checkpoint is not None:
             raise ValueError(f"Receiver kind {kind!r} does not use a neural checkpoint")
         if kind == "b0":
             return components.receiver
-        require_legacy_layout(components.adapter.layout_version, "NRX", "Multi-user NRX support is planned for M5.")
+        if kind in ("kbest", "ep"):
+            from ..builders import build_ep_receiver, build_kbest_receiver
+            builder = build_kbest_receiver if kind == "kbest" else build_ep_receiver
+            return builder(components)
         if nrx_predictions is None:
             raise ValueError("NRX replay requires predictions")
         if isinstance(nrx_predictions, Mapping):
@@ -55,11 +71,6 @@ def build_receiver(kind, components, codec=None, *, checkpoint=None, device=None
         return NrxReplayReceiver(components, *nrx_predictions)
     if kind not in _NEURAL_STAGES:
         raise ValueError(f"Unknown receiver kind: {kind!r}")
-    if kind == "b1":
-        require_legacy_layout(components.adapter.layout_version, "B1", "Multi-user B1 support is planned for M4.")
-    else:
-        require_legacy_layout(components.adapter.layout_version, f"{kind}/G-ECCT",
-                              "G-ECCT supports the 1T1R v1 layout only.")
     if checkpoint is None:
         raise ValueError(f"Receiver kind {kind!r} requires a checkpoint")
     if codec is None:

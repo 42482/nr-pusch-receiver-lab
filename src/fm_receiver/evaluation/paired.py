@@ -10,7 +10,8 @@ import numpy as np
 import torch
 
 from .artifacts import resolve_artifact, write_csv
-from .metrics import ErrorCounts, wilson95
+from .metrics import ErrorCounts, ue_labels, wilson95
+from .oracle import _check_layout
 from ..builders import build_pusch
 from ..config.loader import link_from_dataset, parse_evaluation
 from ..data import shards
@@ -18,12 +19,14 @@ from ..data.datasets import select_points
 from ..data.schema import ObservationBatch
 from ..paths import output_path
 from ..provenance import collect
-from ..receivers.registry import build_receiver
+from ..receivers.registry import build_receiver, check_receiver_layout
 from ..runtime import resolve_device, seed_all
 
 BATCH_SIZE = 16
-_OPTIONS = {"b0": None, "b1": "checkpoint", "b2": "checkpoint", "decoder": "checkpoint", "nrx": "predictions"}
+_OPTIONS = {"b0": None, "kbest": None, "ep": None, "b1": "checkpoint", "b2": "checkpoint",
+            "decoder": "checkpoint", "nrx": "predictions"}
 _FRAME_FIELDS = {"tb_error": np.dtype(bool), "crc_ok": np.dtype(bool), "bit_errors": np.dtype(np.int32)}
+_COUNTS = ("total_blocks", "total_bits", "block_errors", "bit_errors", "crc_failures")
 
 
 @dataclass(frozen=True)
@@ -71,6 +74,7 @@ def _digest_update(digest, y, bits):
 def _point_batches(directory, entries, manifest, replay_sources, components, all_ids, shard_digest):
     parts, remaining = [], BATCH_SIZE
     layout, layout_id = manifest["layout"], manifest["layout_id"]
+    multi_user = layout.get("layout_version") == 2
     for entry in entries:
         obs, truth = shards.read_shard(directory, manifest, entry, with_labels=True)
         ids, y, no, tb = obs["frame_ids"], obs["y"], obs["no"], truth["tb_bits"]
@@ -89,6 +93,12 @@ def _point_batches(directory, entries, manifest, replay_sources, components, all
         while start < len(ids):
             stop = min(start + remaining, len(ids))
             part = slice(start, stop)
+            if multi_user:
+                # Re-encode with the configured RNTIs to catch even a joint TB/Mapper axis swap.
+                encoder = components.adapter.encoder
+                bits = torch.from_numpy(tb[part]).to(encoder.device, dtype=torch.float32)
+                if not np.array_equal(encoder(bits).cpu().numpy(), truth["mapper_bits"][part]):
+                    raise ValueError(f"TB and Mapper labels differ in configured UE order: {entry['labels']}")
             last_noise_batch = (stop + (BATCH_SIZE - 1 if stop == len(ids) else 0)) // BATCH_SIZE
             noise = entry.get("noise_batches", ())[start // BATCH_SIZE:last_noise_batch]
             parts.append((entry, (ids[part], y[part], no[part], tb[part]), replays, noise))
@@ -101,41 +111,133 @@ def _point_batches(directory, entries, manifest, replay_sources, components, all
         yield parts
 
 
-def _record_frames(arrays, name, target, result):
-    bit_errors = (target != result.tb_hat).sum(dim=(-2, -1), dtype=torch.int32).cpu().numpy()
+def _record_frames(arrays, name, target, result, multi_user):
+    bit_errors = (target != result.tb_hat).sum(dim=-1, dtype=torch.int32).cpu().numpy()
+    crc = result.tb_crc.bool().cpu().numpy()
+    if not multi_user:
+        bit_errors, crc = bit_errors[:, 0], crc[:, 0]
     arrays[f"{name}/bit_errors"].append(bit_errors)
     arrays[f"{name}/tb_error"].append(bit_errors != 0)
-    arrays[f"{name}/crc_ok"].append(result.tb_crc[:, 0].bool().cpu().numpy())
+    arrays[f"{name}/crc_ok"].append(crc)
 
 
-def _check_frame_counts(arrays, rows, tb_size, frames):
+def mu_layout(manifest):
+    """Return the bound v2 layout identity, or an empty mapping for historical evaluations."""
+    if manifest.get("layout_version", 1) != 2:
+        shards.require_legacy_manifest(manifest, "Evaluation", "Invalid evaluation layout.")
+        if manifest.get("identity", {}).get("layout_version", 1) != 1:
+            raise ValueError("Evaluation layout identity differs from the manifest")
+        return {}
+    layout = {field: manifest.get(field) for field in shards.MU_LAYOUT_FIELDS}
+    table = layout["ue_table"]
+    if (not isinstance(table, list) or len(table) not in (1, 2)
+            or type(layout["num_tx"]) is not int or layout["num_tx"] != len(table)
+            or type(layout["num_rx_ant"]) is not int or layout["num_rx_ant"] not in (1, 2, 4)
+            or not isinstance(layout["layout_id"], str) or not layout["layout_id"]
+            or any(not isinstance(ue, dict) or type(ue.get("port")) is not int or ue["port"] not in (0, 2)
+                   or type(ue.get("n_rnti")) is not int or not 1 <= ue["n_rnti"] <= 65519
+                   or ue.get("tb_n_id") != 1 or ue.get("dmrs_n_id") != [1, 1] or ue.get("n_scid") != 0
+                   for ue in table)
+            or any(len({ue[key] for ue in table}) != len(table) for key in ("port", "n_rnti"))
+            or any(manifest.get("identity", {}).get(key) != value for key, value in layout.items())):
+        raise ValueError("Invalid evaluation layout identity or ordered UE table")
+    return layout
+
+
+def _mu_row_groups(rows, ue_table, names=None):
+    groups = defaultdict(list)
+    for row in rows:
+        groups[row["receiver"]].append(row)
+    if names is not None and set(groups) != set(names):
+        raise ValueError("Receiver coverage differs")
+    labels = ue_labels(ue_table)
+    for group in groups.values():
+        if len(group) != len(labels) or any(
+                any(key not in row or type(row[key]) is not type(value) or row[key] != value
+                    for key, value in label.items())
+                for row, label in zip(group, labels)):
+            raise ValueError("Metric rows do not match the ordered UE table")
+    return groups
+
+
+def validate_mu_point(rows, names, ue_table, tb_size, max_frames, *, fixed):
+    groups = _mu_row_groups(rows, ue_table, names)
+    if not groups or type(max_frames) is not int or max_frames <= 0 or type(tb_size) is not int or tb_size <= 0:
+        raise ValueError("Invalid evaluation point dimensions")
+    reference = rows[0]
+    frames = reference.get("frames")
+    if type(frames) is not int or not 0 < frames <= max_frames or (fixed and frames != max_frames):
+        raise ValueError("Invalid evaluated frame count")
+    for key in ("input_sha256", "observation_sha256"):
+        if not isinstance(reference.get(key), str) or not reference[key] or any(
+                row.get(key) != reference[key] for row in rows):
+            raise ValueError(f"Receivers did not use paired inputs ({key})")
+    for overall, *users in groups.values():
+        for row in (overall, *users):
+            blocks = frames * len(ue_table) if row is overall else frames
+            bits = blocks * tb_size
+            limits = dict(zip(_COUNTS, (blocks, bits, blocks, bits, blocks), strict=True))
+            if (type(row.get("frames")) is not int or row["frames"] != frames
+                    or row.get("total_blocks") != blocks or row.get("total_bits") != bits
+                    or any(type(row.get(key)) is not int or not 0 <= row[key] <= limit for key, limit in limits.items())
+                    or row.get("bler") != row["block_errors"] / blocks or row.get("ber") != row["bit_errors"] / bits):
+                raise ValueError("Invalid paired frame, TB or bit counts")
+        histogram = overall.get("frame_block_error_histogram")
+        if (any(overall[key] != sum(row[key] for row in users) for key in _COUNTS)
+                or not isinstance(histogram, list) or len(histogram) != len(ue_table) + 1
+                or any(type(value) is not int or value < 0 for value in histogram)
+                or sum(histogram) != frames
+                or sum(ue_errors * count for ue_errors, count in enumerate(histogram)) != overall["block_errors"]):
+            raise ValueError("Overall metrics disagree with UE counts or frame clusters")
+    return frames
+
+
+def _check_frame_counts(arrays, rows, tb_size, frames, ue_table=None):
     ids = arrays["frame_ids"]
     if ids.dtype != np.int64 or ids.shape != (frames,) or len(np.unique(ids)) != frames or frames <= 0:
         raise ValueError("Per-frame file must contain the declared number of unique int64 frame IDs")
+    if ue_table is not None:
+        _mu_row_groups(rows, ue_table)
+    shape = (frames, len(ue_table)) if ue_table is not None else ids.shape
     for row in rows:
         name = row["receiver"]
         errors, crc, bits = (arrays[f"{name}/{field}"] for field in _FRAME_FIELDS)
         for field, array in zip(_FRAME_FIELDS, (errors, crc, bits)):
-            if array.dtype != _FRAME_FIELDS[field] or array.shape != ids.shape:
+            if array.dtype != _FRAME_FIELDS[field] or array.shape != shape:
                 raise ValueError(f"Invalid per-frame {field} for {name}")
-        actual = (len(ids), len(ids) * tb_size, int(errors.sum()), int(bits.sum()), int((~crc).sum()))
-        expected = tuple(row[field] for field in ("total_blocks", "total_bits", "block_errors",
-                                                  "bit_errors", "crc_failures"))
+        if ue_table is not None:
+            if row["frames"] != frames:
+                raise ValueError(f"Per-frame frame count differs for {name}")
+            if row["ue"] is not None:
+                errors, crc, bits = (array[:, row["ue"]] for array in (errors, crc, bits))
+            else:
+                histogram = np.bincount(errors.sum(axis=1), minlength=len(ue_table) + 1).tolist()
+                if histogram != row["frame_block_error_histogram"]:
+                    raise ValueError(f"Per-frame clusters differ for {name}")
+        actual = (errors.size, errors.size * tb_size, int(errors.sum()), int(bits.sum()), int((~crc).sum()))
+        expected = tuple(row[field] for field in _COUNTS)
         if (actual != expected or not np.array_equal(errors, bits > 0)
                 or (bits < 0).any() or (bits > tb_size).any()):
             raise ValueError(f"Per-frame aggregates differ for {name}: {actual} != {expected}")
 
 
-def read_per_frame(output, entry, rows, tb_size):
+def read_per_frame(output, entry, rows, tb_size, *, ue_table=None):
     """Verify a point file and its agreement with the corresponding aggregate rows."""
+    if ue_table is None and "observation_sha256" in entry:
+        ue_table = mu_layout(shards.read_json(Path(output) / "manifest.json")).get("ue_table")
+    if ue_table is not None and any(
+            not entry.get(key) or row.get(key) != entry[key] for row in rows
+            for key in ("input_sha256", "observation_sha256")):
+        raise ValueError("Per-frame inputs differ from the metric rows")
     path = shards.verify_file(output, entry["path"], entry["sha256"])
     fields = {"frame_ids"} | {f"{row['receiver']}/{field}" for row in rows for field in _FRAME_FIELDS}
     arrays = shards.load_npz(path, fields=fields, field_error=f"Unexpected per-frame fields in {path}")
-    _check_frame_counts(arrays, rows, tb_size, entry["frames"])
+    _check_frame_counts(arrays, rows, tb_size, entry["frames"], ue_table)
     return arrays
 
 
 def _resume_per_frame(output, manifest, selected, names):
+    ue_table = mu_layout(manifest).get("ue_table")
     entries = manifest.get("per_frame")
     if not isinstance(entries, list):
         raise ValueError("Invalid per-frame restart point coverage")
@@ -152,9 +254,10 @@ def _resume_per_frame(output, manifest, selected, names):
     rows, all_ids = [], set()
     for point, entry in zip(selected, entries):
         point_rows = rows_by_point[point]
-        if [row["receiver"] for row in point_rows] != list(names):
+        overall = point_rows if ue_table is None else [row for row in point_rows if row.get("ue") is None]
+        if [row["receiver"] for row in overall] != list(names):
             raise ValueError(f"Missing or unexpected metric rows for completed point {point}")
-        arrays = read_per_frame(output, entry, point_rows, manifest["tb_size"])
+        arrays = read_per_frame(output, entry, point_rows, manifest["tb_size"], ue_table=ue_table)
         ids = arrays["frame_ids"].tolist()
         if not all_ids.isdisjoint(ids):
             raise ValueError("Repeated frame IDs across completed points")
@@ -164,7 +267,7 @@ def _resume_per_frame(output, manifest, selected, names):
 
 
 def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, observation_digest, on_result,
-                    frame_arrays):
+                    frame_arrays, multi_user=False):
     counts = {name: ErrorCounts() for name in names}
     total = 0
     for parts in batches:
@@ -183,9 +286,9 @@ def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, 
             frame_arrays["frame_ids"].append(ids)
         for name, receiver in receivers.items():
             result = receiver(batch)
-            counts[name].update(target, result)
+            counts[name].update(target, result, track_ues=multi_user)
             if frame_arrays is not None:
-                _record_frames(frame_arrays, name, target, result)
+                _record_frames(frame_arrays, name, target, result, multi_user)
         start = 0
         for entry, (part_ids, _, _, _), replays, noise in parts:
             end = start + len(part_ids)
@@ -195,9 +298,9 @@ def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, 
                     batch.frame_ids[part], batch.y[part], batch.no[part], layout_id)
                 for name, replay in replays.items():
                     result = replay(observation)
-                    counts[name].update(target[part], result)
+                    counts[name].update(target[part], result, track_ues=multi_user)
                     if frame_arrays is not None:
-                        _record_frames(frame_arrays, name, target[part], result)
+                        _record_frames(frame_arrays, name, target[part], result, multi_user)
                     if on_result is not None:
                         on_result(name, entry, result)
             for stats in noise:
@@ -206,7 +309,7 @@ def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, 
             start = end
         total += len(ids)
         if rule.stop == "adaptive" and total >= rule.min_frames and all(
-                counter.block_errors >= rule.target_block_errors for counter in counts.values()):
+                counter.reached(rule.target_block_errors) for counter in counts.values()):
             break
     return counts
 
@@ -218,8 +321,10 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
     """Evaluate one dataset, optionally saving per-frame results for point-wise restart."""
     directory = Path(directory)
     output = output_path(output, directory)
-    metadata = shards.read_manifest(directory, consumer="Paired evaluation",
-                                    support="Multi-user evaluation is planned for M3.")
+    metadata = shards.read_manifest(directory)
+    multi_user = metadata["schema_version"] == shards.MU_SCHEMA
+    layout = {key: metadata[key] for key in shards.MU_LAYOUT_FIELDS} if multi_user else {}
+    ue_table = layout.get("ue_table")
     dataset_sha256 = shards.sha256(directory / "manifest.json")
     overrides = {key: value for key, value in dict(stop=stop, min_frames=min_frames,
                  target_block_errors=target_block_errors, digest=digest).items() if value is not None}
@@ -239,10 +344,14 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
     columns = dict(columns or {})
     reserved = {"receiver", "kind", "channel", "snr_db", "input_sha256", "observation_sha256", *ErrorCounts().to_dict(),
                 *wilson95(0, 1)}
+    if multi_user:
+        reserved.update(("ue", "port", "rnti", "frames", "frame_block_error_histogram",
+                         "bler_cluster95_lower", "bler_cluster95_upper"))
     if reserved.intersection(columns):
         raise ValueError("Constant columns cannot override metrics")
     records, sources, replay_sources = {}, {}, {}
     for spec in specs:
+        check_receiver_layout(spec.kind, layout.get("layout_version", 1))
         record = records[spec.name] = {"kind": spec.kind, "reference": spec.reference}
         key = _OPTIONS[spec.kind]
         if key is not None:
@@ -264,7 +373,7 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
                 "receivers": {name: {key: record[key] for key in ("kind", "sha256") if key in record}
                               for name, record in records.items()},
                 "receiver_order": list(records), "evaluation": asdict(rule), "columns": columns,
-                "points": [list(point) for point in selected], "source_hashes": hashes}
+                "points": [list(point) for point in selected], "source_hashes": hashes, **layout}
     if per_frame:
         identity["per_frame"] = True
     output.mkdir(parents=True, exist_ok=resume)
@@ -282,12 +391,14 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
         layout_id = metadata["layout_id"]
         if components.adapter.layout_id != layout_id:
             raise ValueError("Dataset resource layout mismatch")
+        if multi_user:
+            _check_layout(directory, metadata, components.adapter)
         receivers = {spec.name: build_receiver(spec.kind, components, checkpoint=sources.get(spec.name),
                                                checkpoint_sha256=records[spec.name].get("sha256"),
                                                device=device, hashes=provenance["file_hashes"])
                      for spec in specs if spec.kind != "nrx"}
         checkpoint_provenance = {name: receiver.checkpoint_provenance
-                                 for name, receiver in receivers.items() if records[name]["kind"] != "b0"}
+                                 for name, receiver in receivers.items() if name in sources}
         if previous.get("checkpoint_provenance", checkpoint_provenance) != checkpoint_provenance:
             raise ValueError("Evaluation restart requires identical checkpoint provenance")
         identity["checkpoint_provenance"] = checkpoint_provenance
@@ -298,7 +409,9 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
                                 "frames": sum(entry["frames"] for entry in grouped[channel, snr])}
                                for channel, snr in selected],
                     "tb_size": metadata["layout"]["tb_size"], "provenance": provenance,
-                    "paired_observations": True, "restarted_from_beginning": resume}
+                    "paired_observations": True, "restarted_from_beginning": resume, **layout}
+        if multi_user and rule.stop == "adaptive":
+            manifest.update(diagnostic=True, formal=False)
         if per_frame:
             manifest["per_frame"] = entries
             manifest["restarted_from_beginning"] = resume and not entries
@@ -310,24 +423,25 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
                                          all_ids, input_digest if rule.digest == "shard" else None)
                 frame_arrays = defaultdict(list) if per_frame else None
                 counts = _evaluate_point(batches, device, layout_id, records, receivers, rule,
-                                         input_digest, observation_digest, on_result, frame_arrays)
-                point_rows = []
-                for name, counter in counts.items():
-                    point_rows.append({"receiver": name, "kind": records[name]["kind"], "channel": channel,
-                                       "snr_db": snr, "input_sha256": input_digest.hexdigest(),
-                                       "observation_sha256": observation_digest.hexdigest(), **counter.to_dict(),
-                                       **wilson95(counter.block_errors, counter.total_blocks), **columns})
+                                         input_digest, observation_digest, on_result, frame_arrays, multi_user)
+                point_rows = [{"receiver": name, "kind": records[name]["kind"], "channel": channel,
+                               "snr_db": snr, "input_sha256": input_digest.hexdigest(),
+                               "observation_sha256": observation_digest.hexdigest(), **row, **columns}
+                              for name, counter in counts.items() for row in counter.rows(ue_table)]
                 if per_frame:
                     arrays = {key: np.concatenate(parts) for key, parts in frame_arrays.items()}
                     relative = f"per_frame/{index:06d}.npz"
                     frames = len(arrays["frame_ids"])
                     try:
-                        _check_frame_counts(arrays, point_rows, manifest["tb_size"], frames)
+                        _check_frame_counts(arrays, point_rows, manifest["tb_size"], frames, ue_table)
                     except ValueError as exc:
                         raise AssertionError(str(exc)) from exc
                     shards.save_npz(output / relative, **arrays)
                     entry = {"path": relative, "sha256": shards.sha256(output / relative),
                              "channel": channel, "snr_db": snr, "frames": frames}
+                    if multi_user:
+                        entry.update(input_sha256=input_digest.hexdigest(),
+                                     observation_sha256=observation_digest.hexdigest())
                 rows.extend(point_rows)
                 shards.write_json(output / "metrics.json", rows)
                 if per_frame:

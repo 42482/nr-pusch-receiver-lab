@@ -16,7 +16,7 @@ from fm_receiver.config.loader import link_from_dataset
 from fm_receiver.data import shards
 from fm_receiver.data.datasets import _system_metadata
 from fm_receiver.data.schema import ObservationBatch
-from fm_receiver.evaluation import link_checks, oracle, paired, report
+from fm_receiver.evaluation import oracle, paired, report
 from fm_receiver.hardware.capture import WaveformSpec, export_waveform
 from fm_receiver.models.outer import OuterTransformer
 from fm_receiver.nrx.experiment import resolve_native_experiment
@@ -320,8 +320,6 @@ class MuGuardTests(unittest.TestCase):
         model = SimpleNamespace(components=components)
         self.assertIs(build_receiver("b0", components), components.receiver)
         checks = (
-            ("Link checks.*M3", lambda: link_checks.evaluate(config, "cpu", None)),
-            ("OFDM loopback.*M3", lambda: link_checks.ofdm_loopback(model, None)),
             ("B1.*M4", lambda: OuterTransformer(adapter)),
             ("B1.*M4", lambda: build_receiver("b1", components)),
             ("CodingAdapter/G-ECCT.*layout_version=1", lambda: CodingAdapter(adapter.encoder, components.receiver.decoder)),
@@ -360,9 +358,9 @@ class MuGuardTests(unittest.TestCase):
             shards.write_json(directory / "manifest.json", manifest)
             for error, call in (
                 ("Dataset schema 1.*Schema 2", lambda: shards.read_manifest(directory)),
-                ("Paired evaluation.*M3", lambda: paired.evaluate(directory, [], output, ROOT)),
-                ("Dataset evaluation/oracle.*M3", lambda: oracle.check_dataset(directory, output)),
-                ("Evaluation report.*M3", lambda: report.build_report([directory], output)),
+                ("Dataset schema 1.*Schema 2", lambda: paired.evaluate(directory, [], output, ROOT)),
+                ("Dataset schema 1.*Schema 2", lambda: oracle.check_dataset(directory, output)),
+                ("requires layout_version=1", lambda: report.build_report([directory], output)),
             ):
                 with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
                     call()

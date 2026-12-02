@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 
 from .artifacts import write_csv
-from .metrics import wilson95
+from .metrics import cluster95, wilson95
 from ..data.shards import empty_output, read_json, require_legacy_manifest
 from ..paths import output_path, require_empty_output
 
@@ -30,7 +30,13 @@ def _validated_rows(directory):
     if (not isinstance(manifest, dict) or manifest.get("status") != "completed"
             or manifest.get("paired_observations") is not True):
         raise ValueError(f"Evaluation is incomplete: {directory}")
-    require_legacy_manifest(manifest, "Evaluation report", "Multi-user reporting is planned for M3.")
+    layout = {}
+    if manifest.get("layout_version") == 2:
+        from .paired import mu_layout, validate_mu_point
+        layout = mu_layout(manifest)
+    else:
+        require_legacy_manifest(manifest, "Evaluation report", "Expected a v2 evaluation manifest for multi-user data.")
+    ue_table = layout.get("ue_table")
     dataset_name = manifest.get("dataset_name", directory.name)
     if not isinstance(dataset_name, str) or not dataset_name.strip():
         raise ValueError("Expected a dataset name")
@@ -55,7 +61,7 @@ def _validated_rows(directory):
         if type(frames) is not int or frames <= 0 or point in requested:
             raise ValueError(f"Invalid evaluation point: {point}")
         requested[point] = frames
-    if requested and set(requested) != set(points):
+    if (requested or layout) and set(requested) != set(points):
         raise ValueError("Evaluation point coverage differs")
     receivers = manifest.get("receivers", {})
     rule = manifest.get("evaluation", {})
@@ -67,6 +73,14 @@ def _validated_rows(directory):
     if tb_size is not None and (type(tb_size) is not int or tb_size <= 0):
         raise ValueError("Invalid transport block size")
     for point, values in points.items():
+        if layout:
+            validate_mu_point(values, receivers, ue_table, tb_size, requested[point], fixed=fixed)
+            for row in values:
+                if row["ue"] is None:
+                    row.update(cluster95(row["frame_block_error_histogram"]))
+                else:
+                    row.update(wilson95(row["block_errors"], row["total_blocks"]))
+            continue
         names = {row["receiver"] for row in values}
         if len(names) != len(values) or (receivers and names != receivers):
             raise ValueError(f"Receiver coverage differs at {point}")
@@ -96,21 +110,36 @@ def _validated_rows(directory):
                     or not math.isclose(row["ber"], row["bit_errors"] / bits)):
                 raise ValueError(f"Error rates differ from counts at {point}")
             row.update(wilson95(row["block_errors"], blocks))
-    return dataset_name, rows
+    return dataset_name, rows, layout
+
+
+def _display_channel(channel, layout):
+    return "tdl-b" if channel == "double-tdl" and layout.get("num_tx") == 1 else channel
+
+
+def _display_ue(row):
+    if row["ue"] is None:
+        return "Overall"
+    return f"UE {row['ue']} (port {row['port']}, RNTI {row['rnti']})"
 
 
 def _plot(output, evaluations, rate, total, y_label):
     import matplotlib.pyplot as plt
 
-    panels = [(directory, channel, [row for row in rows if row["channel"] == channel])
-              for directory, rows in evaluations for channel in dict.fromkeys(row["channel"] for row in rows)
+    panels = [(directory, _display_channel(channel, layout), layout,
+               [row for row in rows if row["channel"] == channel])
+              for directory, rows, layout in evaluations for channel in dict.fromkeys(row["channel"] for row in rows)
               if channel is not None]
     cols = min(2, len(panels))
     nrows = (len(panels) + cols - 1) // cols
     fig, axes = plt.subplots(nrows, cols, figsize=(6 * cols, 4 * nrows), sharey=True, squeeze=False)
-    for axis, (directory, channel, rows) in zip(axes.flat, panels):
-        for name in dict.fromkeys(row["receiver"] for row in rows):
-            values = sorted((row for row in rows if row["receiver"] == name), key=lambda row: row["snr_db"])
+    for axis, (directory, channel, layout, rows) in zip(axes.flat, panels):
+        groups = defaultdict(list)
+        for row in rows:
+            name = f"{row['receiver']} · {_display_ue(row)}" if layout else row["receiver"]
+            groups[name].append(row)
+        for name, group in groups.items():
+            values = sorted(group, key=lambda row: row["snr_db"])
             line, = axis.semilogy([row["snr_db"] for row in values],
                                   [row[rate] or 1 / row[total] for row in values], "-", label=name)
             for marker, subset in (("o", [row for row in values if row[rate]]),
@@ -137,24 +166,40 @@ def build_report(directories, output):
     output = output_path(output, *directories)
     require_empty_output(output)
     evaluations = [(directory, *_validated_rows(directory)) for directory in directories]
-    curves = [(directory, rows) for directory, _, rows in evaluations if any(row["channel"] is not None for row in rows)]
-    links = "[Combined counts and Wilson intervals](metrics_all.csv)"
+    curves = [(directory, rows, layout) for directory, _, rows, layout in evaluations
+              if any(row["channel"] is not None for row in rows)]
+    links = ("[Combined counts and 95% intervals](metrics_all.csv)" if any(layout for _, _, _, layout in evaluations)
+             else "[Combined counts and Wilson intervals](metrics_all.csv)")
     if curves:
         links += " · BLER [PNG](bler_all.png) [PDF](bler_all.pdf) · BER [PNG](ber_all.png) [PDF](ber_all.pdf)"
     lines = ["# Paired receiver evaluation", "", links, ""]
-    for directory, dataset_name, rows in evaluations:
-        lines += [f"## {directory}", "",
-                  "| Channel | Es/N0 (dB) | Receiver | TBs | BLER | Wilson 95% | BER |",
-                  "| --- | ---: | --- | ---: | ---: | ---: | ---: |"]
+    for directory, dataset_name, rows, layout in evaluations:
+        lines += [f"## {directory}", ""]
+        if layout:
+            lines += ["Overall BLER intervals resample complete frames. Per-UE intervals use Wilson's method.", ""]
+            if any(row["channel"] == "double-tdl" for row in rows):
+                if layout["num_tx"] == 1:
+                    lines += ["TDL-B uses the first link of this project's Double-TDL setting.", ""]
+                else:
+                    lines += ["Double-TDL uses this project's setting with normalized TDL-B/TDL-C and Es/N0.", ""]
+                lines += ["The original NRX setup uses fixed profiles, unnormalized channels and Eb/N0. "
+                          "Numerical comparisons require matched channel and SNR settings.", ""]
+            lines += ["| Channel | Es/N0 (dB) | Receiver | UE | Frames | TBs | BLER | BLER 95% | BER |",
+                      "| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+        else:
+            lines += ["| Channel | Es/N0 (dB) | Receiver | TBs | BLER | Wilson 95% | BER |",
+                      "| --- | ---: | --- | ---: | ---: | ---: | ---: |"]
         for row in rows:
             channel = dataset_name if row["channel"] is None else row["channel"]
             snr = "" if row["snr_db"] is None else f"{row['snr_db']:g}"
-            lines.append(f"| {channel} | {snr} | {row['receiver']} | {row['total_blocks']} | "
-                         f"{row['bler']:.6g} | [{row['bler_wilson95_lower']:.6g}, "
-                         f"{row['bler_wilson95_upper']:.6g}] | {row['ber']:.6g} |")
+            label = f"{_display_ue(row)} | {row['frames']} | " if layout else ""
+            interval = "bler_cluster95" if layout and row["ue"] is None else "bler_wilson95"
+            lines.append(f"| {_display_channel(channel, layout)} | {snr} | {row['receiver']} | "
+                         f"{label}{row['total_blocks']} | {row['bler']:.6g} | "
+                         f"[{row[f'{interval}_lower']:.6g}, {row[f'{interval}_upper']:.6g}] | {row['ber']:.6g} |")
         lines.append("")
     with empty_output(output):
-        write_csv(output / "metrics_all.csv", [row for _, _, rows in evaluations for row in rows])
+        write_csv(output / "metrics_all.csv", [row for _, _, rows, _ in evaluations for row in rows])
         if curves:
             _plot(output, curves, "bler", "total_blocks", "TB BLER")
             _plot(output, curves, "ber", "total_bits", "TB BER")

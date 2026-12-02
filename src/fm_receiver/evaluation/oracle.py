@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .metrics import ErrorCounts
+from .metrics import ErrorCounts, ue_labels
 from ..builders import build_pusch
 from ..config.loader import link_from_dataset
 from ..data import shards
@@ -34,13 +34,14 @@ def check_dataset(directory, output, *, oracle=False, device="cpu"):
     """Validate all shards and record the optional label-derived BP oracle counts."""
     directory, output = Path(directory), output_path(output, directory)
     require_empty_output(output)
-    manifest = shards.read_manifest(directory, consumer="Dataset evaluation/oracle",
-                                    support="Multi-user evaluation is planned for M3.")
+    manifest = shards.read_manifest(directory)
     config = link_from_dataset(manifest["system_config"])
     device = resolve_device(device)
     seed_all(config.runtime.seed, device, config.runtime.cpu_threads)
     components = build_pusch(config, device)
-    _check_layout(directory, manifest, components.adapter)
+    adapter = components.adapter
+    _check_layout(directory, manifest, adapter)
+    multi_user = adapter.layout_version == 2
     counts = ErrorCounts()
     for _, _, truth in shards.dataset(directory, with_labels=True):
         if oracle:
@@ -48,13 +49,20 @@ def check_dataset(directory, output, *, oracle=False, device="cpu"):
                 part = slice(start, start + 16)
                 llr = (torch.from_numpy(truth["mapper_bits"][part]).to(device).float() * 2 - 1) * 20
                 bits, crc = components.receiver.decoder(llr)
-                counts.update(torch.from_numpy(truth["tb_bits"][part]).to(device), ReceiverResult(bits, crc))
+                counts.update(torch.from_numpy(truth["tb_bits"][part]).to(device), ReceiverResult(bits, crc),
+                              track_ues=multi_user)
     result = {"status": "completed", "kind": "dataset_check", "oracle": oracle,
               "dataset_sha256": shards.sha256(directory / "manifest.json"), "layout_id": manifest["layout_id"],
               "frames": manifest["frames"], "shards": len(manifest["shards"])}
+    if multi_user:
+        result.update({key: manifest[key] for key in shards.MU_LAYOUT_FIELDS})
     if oracle:
         result.update(llr_sign="log P(1)/P(0)", **counts.to_dict())
-        if counts.total_blocks != manifest["frames"] or any(
+        if multi_user:
+            labels = ue_labels(manifest["ue_table"])[1:]
+            result["per_ue"] = [label | counter.to_dict(include_frames=True)
+                                for label, counter in zip(labels, counts.per_ue, strict=True)]
+        if counts.frames != manifest["frames"] or counts.total_blocks != manifest["frames"] * adapter.num_tx or any(
                 (counts.bit_errors, counts.block_errors, counts.crc_failures)):
             result.update(status="failed", error="Oracle failed: LLR sign, mapper order or common decoder differs")
     with shards.empty_output(output):

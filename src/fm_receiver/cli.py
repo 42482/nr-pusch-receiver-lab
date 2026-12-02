@@ -8,7 +8,7 @@ import sys
 import traceback
 
 from .config import DEFAULT_LINK_CHECK, load_link_config
-from .config.schema import CHANNELS, LEGACY_CHANNELS, require_legacy_layout
+from .config.schema import CHANNELS
 from .runtime import prepare_cache, resolve_device, environment_snapshot, seed_all
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,7 +21,7 @@ def _parser(kind):
     parser.add_argument("--seed", type=int, help="Override the evaluation payload/noise seed")
     parser.add_argument("--output", type=Path, help="New run directory; must not already exist")
     parser.add_argument("--batch-size", type=int)
-    parser.add_argument("--channel", choices=LEGACY_CHANNELS if kind == "evaluate" else CHANNELS)
+    parser.add_argument("--channel", choices=CHANNELS)
     if kind == "evaluate":
         parser.add_argument("--scenario", choices=("all", "hello", "passthrough", "awgn", "ofdm-loopback"),
                             default="all")
@@ -56,8 +56,8 @@ def _overrides(config, args, kind):
 
 def _compare_run(run, previous):
     previous = previous.resolve()
-    if json.loads((previous / "requested_config.json").read_text()) != json.loads(
-            (run.path / "requested_config.json").read_text()):
+    config = json.loads((run.path / "requested_config.json").read_text())
+    if json.loads((previous / "requested_config.json").read_text()) != config:
         raise ValueError("Comparison runs must use identical effective requested configurations")
     old_env = json.loads((previous / "environment.json").read_text())
     new_env = json.loads((run.path / "environment.json").read_text())
@@ -70,6 +70,8 @@ def _compare_run(run, previous):
     new = json.loads((run.path / "metrics.json").read_text())
     keys = ("scenario", "snr_db", "seed", "bit_errors", "total_bits", "block_errors",
             "total_blocks", "crc_failures", "input_sha256")
+    if config["system"].get("layout_version") == 2:
+        keys += ("ue", "port", "rnti", "frames")
     def select(rows):
         return [{k: row.get(k) for k in keys} for row in rows]
     if select(old) != select(new):
@@ -84,8 +86,6 @@ def _run(kind, argv=None):
     try:
         requested, config_files = load_link_config(args.config)
         config = _overrides(requested, args, kind)
-        if kind == "evaluate":
-            require_legacy_layout(config.system.layout_version, "Link checks", "Multi-user evaluation is planned for M3.")
         if args.output:
             from .paths import data_path
             data_path(args.output)
