@@ -320,8 +320,8 @@ class MuGuardTests(unittest.TestCase):
         model = SimpleNamespace(components=components)
         self.assertIs(build_receiver("b0", components), components.receiver)
         checks = (
-            ("B1.*M4", lambda: OuterTransformer(adapter)),
-            ("B1.*M4", lambda: build_receiver("b1", components)),
+            ("B1 requires v2 topology", lambda: OuterTransformer(adapter)),
+            ("B1 requires v2 topology", lambda: build_receiver("b1", components)),
             ("CodingAdapter/G-ECCT.*layout_version=1", lambda: CodingAdapter(adapter.encoder, components.receiver.decoder)),
             ("b2/G-ECCT.*layout_version=1", lambda: build_receiver("b2", components)),
             ("decoder/G-ECCT.*layout_version=1", lambda: build_receiver("decoder", components)),
@@ -338,7 +338,7 @@ class MuGuardTests(unittest.TestCase):
                 call()
         for stage in ("decoder", "joint", "outer"):
             options = SimpleNamespace(stage=stage)
-            error = "B1 training.*M4" if stage == "outer" else f"{stage} training/G-ECCT.*layout_version=1"
+            error = "B1 requires v2 topology" if stage == "outer" else f"{stage} training/G-ECCT.*layout_version=1"
             with self.subTest(stage=stage):
                 with self.assertRaisesRegex(ValueError, error):
                     TrainOptions.from_experiment(experiment, stage, 42)
@@ -366,14 +366,14 @@ class MuGuardTests(unittest.TestCase):
                     call()
             self.assertFalse(output.exists())
 
-    def test_experiment_loader_rejects_neural_receivers(self):
+    def test_experiment_loader_rejects_legacy_only_receivers(self):
         with tempfile.TemporaryDirectory() as temporary:
             configs = Path(temporary) / "configs"
             configs.mkdir()
             (configs / "system.toml").write_text(
                 (ROOT / "configs/system/pusch_4prb_mcs9_u1r4.toml").read_text())
             path = configs / "experiment.toml"
-            for kind, error in (("b1", "B1.*M4"), ("b2", "B2/G-ECCT.*layout_version=1"), ("nrx", "NRX.*M5")):
+            for kind, error in (("b2", "B2/G-ECCT.*layout_version=1"), ("nrx", "NRX.*M5")):
                 with self.subTest(kind=kind):
                     path.write_text(f'label = "test"\nsystem = "system.toml"\n[receiver]\nkind = "{kind}"\n')
                     with self.assertRaisesRegex(ValueError, error):

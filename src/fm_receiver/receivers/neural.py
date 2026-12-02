@@ -16,8 +16,6 @@ class NeuralReceiverNetwork(nn.Module):
         if inner is not None:
             require_legacy_layout(components.adapter.layout_version, "B2/G-ECCT",
                                   "G-ECCT supports the 1T1R v1 layout only.")
-        elif outer is not None:
-            require_legacy_layout(components.adapter.layout_version, "B1", "Multi-user B1 support is planned for M4.")
         self.outer = outer
         self.inner = inner
         if front not in ("outer", "soft_detection"):
@@ -35,7 +33,10 @@ class NeuralReceiverNetwork(nn.Module):
         with torch.no_grad():
             if self.front == "soft_detection":
                 return soft_detect(self.components, observation)
-            h, err = self.components.receiver.channel_estimator(observation.y, observation.no)
+            no = observation.no
+            if self.components.adapter.layout_version == 2 and no.ndim:
+                no = no.reshape(len(observation.y), 1, 1)
+            h, err = self.components.receiver.channel_estimator(observation.y, no)
         return self.outer(observation, h), h, err
 
     def inner_output(self, code_llr):
@@ -61,7 +62,7 @@ class NeuralReceiverNetwork(nn.Module):
             target = batch.h_true[:, 0, 0, 0, 0].to(chest.dtype)
         return llr, (chest - target / scale).abs().square().mean()
 
-    def loss(self, batch, decode=False):
+    def loss(self, batch, decode=False, *, track_ues=False):
         chest_mse = None
         if self.chest_loss_weight > 0:
             llr, chest_mse = self.chest_mse(batch)
@@ -84,7 +85,8 @@ class NeuralReceiverNetwork(nn.Module):
                 error_logits[:, ~codec.known_zero], target_error[:, ~codec.known_zero])
             loss = loss + error_loss
         output = self._decode(llr, decoded) if decode else None
-        mapper_errors = int(((llr > 0) != batch.labels.mapper_bits.bool()).sum())
+        errors = (llr > 0) != batch.labels.mapper_bits.bool()
+        mapper_errors = errors.sum(dim=(0, 2)) if track_ues else int(errors.sum())
         return loss, bit_loss, mapper_errors, output
 
     def forward(self, observation: ObservationBatch) -> ReceiverResult:

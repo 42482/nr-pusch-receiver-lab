@@ -3,7 +3,8 @@
 from collections.abc import Mapping
 from pathlib import Path
 
-from ..config.schema import require_legacy_layout
+from ..config.schema import require_b1_layout, require_legacy_layout
+from ..decoders.tb import bp20_contract
 from ..models.gecct import GroupedECCT
 from ..models.outer import OuterTransformer
 from ..provenance import source_hashes
@@ -16,13 +17,14 @@ from .nrx import NrxReplayReceiver
 
 _NEURAL_STAGES = {"b1": "outer", "b2": "joint", "decoder": "decoder"}
 _LAYOUT_SUPPORT = {
-    "b1": ("B1", "Multi-user B1 support is planned for M4."),
     "nrx": ("NRX", "Multi-user NRX support is planned for M5."),
     **{kind: (f"{kind}/G-ECCT", "G-ECCT supports the 1T1R v1 layout only.") for kind in ("b2", "decoder")},
 }
 
 
-def check_receiver_layout(kind, layout_version):
+def check_receiver_layout(kind, layout_version, *, num_tx=1, num_rx_ant=1):
+    if kind == "b1":
+        require_b1_layout(layout_version, num_tx, num_rx_ant)
     if kind in _LAYOUT_SUPPORT:
         require_legacy_layout(layout_version, *_LAYOUT_SUPPORT[kind])
     if kind in ("kbest", "ep") and layout_version != 2:
@@ -30,10 +32,13 @@ def check_receiver_layout(kind, layout_version):
 
 
 def load_networks(checkpoint_path, components, codec, device, *, hashes=None, sha256=None):
-    require_legacy_layout(components.adapter.layout_version, "Neural checkpoints",
-                          "Multi-user B1 support is planned for M4. G-ECCT supports 1T1R v1 only.")
+    adapter = components.adapter
     # sha256: the digest an evaluation recorded; the loaded bytes must still match it.
-    value, _ = read_checkpoint(checkpoint_path, device, components.adapter.layout_id, codec.layout_id, sha256=sha256)
+    if adapter.layout_version == 2:
+        value, _ = read_checkpoint(checkpoint_path, device, adapter.layout_id,
+                                   bp_contract=bp20_contract(), sha256=sha256)
+    else:
+        value, _ = read_checkpoint(checkpoint_path, device, adapter.layout_id, codec.layout_id, sha256=sha256)
     config = checkpoint_model_config(value)
     outer, inner = None, None
     if config.outer is not None:
@@ -54,7 +59,8 @@ def load_networks(checkpoint_path, components, codec, device, *, hashes=None, sh
 def build_receiver(kind, components, codec=None, *, checkpoint=None, device=None,
                    nrx_predictions=None, hashes=None, checkpoint_sha256=None):
     """Use frame_ids, y, llr and layout_id as NRX replay arguments."""
-    check_receiver_layout(kind, components.adapter.layout_version)
+    adapter = components.adapter
+    check_receiver_layout(kind, adapter.layout_version, num_tx=adapter.num_tx, num_rx_ant=adapter.num_rx_ant)
     if kind in ("b0", "nrx", "kbest", "ep"):
         if checkpoint is not None:
             raise ValueError(f"Receiver kind {kind!r} does not use a neural checkpoint")
@@ -73,10 +79,10 @@ def build_receiver(kind, components, codec=None, *, checkpoint=None, device=None
         raise ValueError(f"Unknown receiver kind: {kind!r}")
     if checkpoint is None:
         raise ValueError(f"Receiver kind {kind!r} requires a checkpoint")
-    if codec is None:
-        codec = CodingAdapter(components.adapter.encoder, components.receiver.decoder)
+    if codec is None and adapter.layout_version == 1:
+        codec = CodingAdapter(adapter.encoder, components.receiver.decoder)
     if device is None:
-        device = components.adapter.encoder.device
+        device = adapter.encoder.device
     network, source = load_networks(checkpoint, components, codec, device, hashes=hashes, sha256=checkpoint_sha256)
     expected = STAGES[_NEURAL_STAGES[kind]].networks
     present = tuple(key for key in ("outer", "inner") if getattr(network, key) is not None)

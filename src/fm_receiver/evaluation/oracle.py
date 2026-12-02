@@ -10,6 +10,7 @@ from ..builders import build_pusch
 from ..config.loader import link_from_dataset
 from ..data import shards
 from ..data.schema import ReceiverResult
+from ..decoders.tb import decode_mapper_oracle
 from ..paths import output_path, require_empty_output
 from ..runtime import resolve_device, seed_all
 
@@ -47,8 +48,8 @@ def check_dataset(directory, output, *, oracle=False, device="cpu"):
         if oracle:
             for start in range(0, len(truth["tb_bits"]), 16):
                 part = slice(start, start + 16)
-                llr = (torch.from_numpy(truth["mapper_bits"][part]).to(device).float() * 2 - 1) * 20
-                bits, crc = components.receiver.decoder(llr)
+                mapper_bits = torch.from_numpy(truth["mapper_bits"][part]).to(device)
+                bits, crc = decode_mapper_oracle(components.receiver.decoder, mapper_bits)
                 counts.update(torch.from_numpy(truth["tb_bits"][part]).to(device), ReceiverResult(bits, crc),
                               track_ues=multi_user)
     result = {"status": "completed", "kind": "dataset_check", "oracle": oracle,

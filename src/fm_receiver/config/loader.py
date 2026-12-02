@@ -10,7 +10,7 @@ from .schema import (
     BaselineConfig, DMRSConfig, DataConfig, EvaluationConfig, Experiment, ExperimentDataConfig,
     ExperimentEvaluationConfig, InnerModelConfig, LinkCheckConfig, LinkConfig, ModelConfig, NrxModelConfig,
     NrxSourceConfig, OuterModelConfig, OverfitConfig, ReceiverConfig, RuntimeConfig, SamplesConfig,
-    StageConfig, SystemConfig, TDLConfig, TestsetConfig, TrainingConfig, require_legacy_layout,
+    StageConfig, SystemConfig, TDLConfig, TestsetConfig, TrainingConfig, require_b1_layout, require_legacy_layout,
 )
 
 DEFAULT_LINK_CHECK = Path("configs/link_checks/b0_awgn.toml")
@@ -184,10 +184,12 @@ def load_experiment(path: str | Path, *, for_dataset_export=False) -> tuple[Expe
         require_legacy_layout(link.system.layout_version, "B2/G-ECCT (decoder and joint)",
                               "G-ECCT supports the 1T1R v1 layout only.")
     elif not for_dataset_export:
-        require_legacy_layout(link.system.layout_version, "B1", "Multi-user B1 support is planned for M4.")
+        require_b1_layout(link.system.layout_version, link.system.num_tx, link.system.num_rx_ant)
     model = parse_model_config(raw.get("model", {}))
     if model.outer is None or (model.inner is not None) != (receiver.kind == "b2"):
         raise ValueError("b1 requires model.outer and b2 requires model.outer and model.inner")
+    if link.system.layout_version == 2 and model.outer.chest_readout:
+        raise ValueError("chest_readout is unsupported for B1 layout_version=2")
     stages = {"outer"} if receiver.kind == "b1" else {"decoder", "joint"}
     training = _training(raw.get("training"), stages)
     return Experiment(label, link, receiver, model, training), (path, source)

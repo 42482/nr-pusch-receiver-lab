@@ -12,6 +12,7 @@ from torch import nn
 from ..config import Experiment, StageConfig
 from ..data.schema import ReceiverResult
 from ..data.shards import writer_lock
+from ..decoders.tb import bp20_contract, decode_mapper_oracle
 from ..e2e_model import E2EModel
 from ..models.outer import OuterTransformer
 from ..models.gecct import GroupedECCT
@@ -20,20 +21,22 @@ from ..receivers.neural import NeuralReceiverNetwork
 from ..runtime import seed_all, environment_snapshot
 from ..sionna_adapter import CodingAdapter
 from ..evaluation.artifacts import json_default, resolve_artifact, run_config_copies, save_run_config, write_json
-from ..evaluation.metrics import ErrorCounts
+from ..evaluation.metrics import ErrorCounts, ue_labels
 from .checkpoint import (atomic_save, checkpoint_model_config, checkpoint_source_changes, load_checkpoint,
                          preserve_random_state, random_state, read_checkpoint, restore_random,
                          resume_signature_matches)
 from .data import TrainingData
-from .stages import STAGES, require_legacy_training
+from .stages import STAGES, check_training_layout
 
 
 def build_training(experiment: Experiment, device, options):
-    require_legacy_training(experiment, options.stage)
+    check_training_layout(experiment, options.stage)
     config = experiment.link
     seed_all(options.seed, device, config.runtime.cpu_threads)
     model = E2EModel(config, device, options.seed)
-    codec = CodingAdapter(model.components.adapter.encoder, model.components.receiver.decoder)
+    codec = None
+    if config.system.layout_version == 1:
+        codec = CodingAdapter(model.components.adapter.encoder, model.components.receiver.decoder)
     stage = STAGES[options.stage]
     outer = OuterTransformer(model.components.adapter, experiment.model.outer) if "outer" in stage.networks else None
     inner = GroupedECCT(codec, experiment.model.inner) if "inner" in stage.networks else None
@@ -81,6 +84,8 @@ def optimizer_step(data, networks, optimizer, options, step, microbatch):
 @torch.no_grad()
 def validate(data, networks, options):
     networks.eval()
+    adapter = networks.components.adapter
+    multi_user = adapter.layout_version == 2
     counts = ErrorCounts()
     total_loss = total_bce = errors = bits = total_chest = 0
     chest_by_channel, frames_by_channel = {"awgn": 0., "tdl_a": 0.}, {"awgn": 0, "tdl_a": 0}
@@ -88,7 +93,7 @@ def validate(data, networks, options):
     for offset in range(0, total, options.microbatch):
         size = min(options.microbatch, total - offset)
         batch = data.batch(0, offset, size, validation=True)
-        loss, bce, error, output = networks.loss(batch, decode=True)
+        loss, bce, error, output = networks.loss(batch, decode=True, track_ues=multi_user)
         counts.update(batch.labels.tb_bits, ReceiverResult(*output))
         total_loss += float(loss) * size
         total_bce += float(bce) * size
@@ -107,14 +112,30 @@ def validate(data, networks, options):
                  "chest_weighted_over_bce": networks.chest_loss_weight * total_chest / max(total_bce, 1e-30),
                  **{f"chest_mse_{c}": chest_by_channel[c] / frames_by_channel[c]
                     for c in chest_by_channel if frames_by_channel[c]}}
+    if multi_user:
+        ue_errors = errors.tolist()
+        errors = sum(ue_errors)
+        ue_bits = bits // adapter.num_tx
+        labels = ue_labels([asdict(ue) for ue in adapter.ue_table])[1:]
+        extra.update(mapper_bit_errors=errors, mapper_total_bits=bits,
+                     per_ue=[label | counter.to_dict(include_frames=True) |
+                             {"mapper_bit_errors": error, "mapper_total_bits": ue_bits,
+                              "mapper_ber": error / ue_bits}
+                             for label, counter, error in zip(labels, counts.per_ue, ue_errors, strict=True)])
     return {"loss": total_loss / total, "mapper_bce": total_bce / total,
-            "mapper_ber": errors / bits, **extra, **counts.to_dict()}
+            "mapper_ber": errors / bits, **extra, **counts.to_dict(include_frames=multi_user)}
 
 
 def oracle_check(model, codec):
-    """Verify parity, scrambling, puncture handling and TB/CRC recovery."""
+    """Verify the link's Mapper-to-TB recovery and the legacy CodingAdapter's parity mapping."""
     with torch.no_grad():
         batch = model.generate(4, "passthrough")
+        if model.components.adapter.layout_version == 2:
+            bits, crc = decode_mapper_oracle(model.components.receiver.decoder, batch.labels.mapper_bits)
+            torch.testing.assert_close(bits, batch.labels.tb_bits, rtol=0, atol=0)
+            if not bool(crc.all()):
+                raise AssertionError("Oracle NR recovery CRC failure")
+            return {"oracle_tb_crc": True, "bp_contract": bp20_contract()}
         code = codec.code_labels(batch.labels.tb_bits)
         if not bool((codec.syndrome(code) == 0).all()):
             raise AssertionError("Legal codewords fail parity checks")
@@ -140,7 +161,9 @@ def _formal_training(options):
 
 def _overfit_passed(metrics, options):
     return metrics["block_errors"] == 0 and (
-        not STAGES[options.stage].check_mapper_ber or metrics["mapper_ber"] <= options.overfit_config.mapper_ber_max)
+        not STAGES[options.stage].check_mapper_ber or
+        all(ue["mapper_ber"] <= options.overfit_config.mapper_ber_max
+            for ue in metrics.get("per_ue", (metrics,))))
 
 
 # Files written while a run is set up, before its step-0 checkpoint; `.tmp` marks an interrupted publish.
@@ -175,7 +198,7 @@ def _init_identity(records):
 
 def train(experiment: Experiment, device, options, output, root, resume=False,
           allow_source_change=False, *, init=None, config_files=(), artifact_root=None):
-    require_legacy_training(experiment, options.stage)
+    check_training_layout(experiment, options.stage)
     options.validate()
     init = {} if init is None else init
     if init.keys() - {"outer", "inner"}:
@@ -191,6 +214,15 @@ def train(experiment: Experiment, device, options, output, root, resume=False,
 def _train(experiment, device, options, output, root, resume, allow_source_change, init, config_files, artifact_root):
     stage = STAGES[options.stage]
     model, codec, networks = build_training(experiment, device, options)
+    layout_id = model.components.adapter.layout_id
+    if codec is None:
+        binding = {"bp_contract": bp20_contract()}
+        decoder_record = binding
+        checkpoint_checks = binding
+    else:
+        binding = {"codec_layout_id": codec.layout_id}
+        decoder_record = {"codec": codec.metadata()}
+        checkpoint_checks = {"codec_id": codec.layout_id}
     data = TrainingData(model, options)
     config = experiment.link
     provenance = collect(root)
@@ -220,8 +252,7 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
         restart = _restart_record(output, recorded_signature)
         resume = False
     if resume:
-        checkpoint = load_checkpoint(output / "last.pt", device,
-                                     model.components.adapter.layout_id, codec.layout_id)
+        checkpoint = load_checkpoint(output / "last.pt", device, layout_id, **checkpoint_checks)
         if not resume_signature_matches(checkpoint, signature):
             raise ValueError("Resume requires identical data/optimizer configuration")
         recorded_models = checkpoint_model_config(checkpoint)
@@ -252,8 +283,8 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
                 reference = path
                 path, expected = resolve_artifact(reference, artifact_root)
                 record["reference"] = reference
-            pretrained, record["sha256"] = read_checkpoint(path, device, model.components.adapter.layout_id,
-                                                           codec.layout_id, sha256=expected)
+            pretrained, record["sha256"] = read_checkpoint(path, device, layout_id,
+                                                           sha256=expected, **checkpoint_checks)
             module = getattr(networks, key)
             if module is None or pretrained.get(key) is None:
                 raise ValueError("Checkpoint does not contain requested network")
@@ -296,7 +327,7 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
               "config_files": run_config_copies(config_files),
               "provenance": provenance, "init_checkpoints": init_checkpoints,
               "resume_source_changes": resume_source_changes,
-              "layout_id": model.components.adapter.layout_id, "codec": codec.metadata(),
+              "layout_id": layout_id, **decoder_record,
               "device": device, "formal_training": _formal_training(options), "signature": recorded_signature}
     # The identity is published before any other file, so a restart can always check it.
     write_json(output / "manifest.json", status)
@@ -322,7 +353,7 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
         nonlocal best_score, stale
         value = {"format_version": 2, "stage": options.stage, "model_kind": options.stage,
                  "model_config": checkpoint_models, "signature": signature,
-                 "layout_id": model.components.adapter.layout_id, "codec_layout_id": codec.layout_id,
+                 "layout_id": layout_id, **binding,
                  "source_hashes": hashes, "provenance": provenance,
                  "step": step, "best_score": best_score if improved_score is None else improved_score,
                  "stale": stale if improved_score is None else 0,

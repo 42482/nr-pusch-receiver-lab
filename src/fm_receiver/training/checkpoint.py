@@ -50,23 +50,29 @@ def preserve_random_state():
         restore_random(state)
 
 
-def load_checkpoint(path, device, layout_id, codec_id):
+def load_checkpoint(path, device, layout_id, codec_id=None, *, bp_contract=None):
     # Only load checkpoints produced by this project from trusted experiment storage.
     value = torch.load(path, map_location=device, weights_only=False)
     if value.get("format_version") not in (1, 2):
         raise ValueError("Unsupported checkpoint format")
-    if value["layout_id"] != layout_id or value["codec_layout_id"] != codec_id:
+    if value.get("layout_id") != layout_id:
+        raise ValueError("Checkpoint resource/codec layout mismatch")
+    if bp_contract is not None:
+        if (value["format_version"] != 2 or value.get("bp_contract") != bp_contract
+                or "codec_layout_id" in value or value.get("model_kind") != "outer"):
+            raise ValueError("Checkpoint BP20 contract mismatch for B1 layout_version=2")
+    elif "codec_layout_id" not in value or value["codec_layout_id"] != codec_id:
         raise ValueError("Checkpoint resource/codec layout mismatch")
     return value
 
 
-def read_checkpoint(path, device, layout_id, codec_id, *, sha256=None):
+def read_checkpoint(path, device, layout_id, codec_id=None, *, bp_contract=None, sha256=None):
     """Load a checkpoint and its SHA256 from the same bytes, so a recorded digest always names the loaded weights."""
     data = Path(path).read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     if sha256 is not None and digest != sha256:
         raise ValueError(f"Checkpoint changed after it was verified: {path}")
-    return load_checkpoint(io.BytesIO(data), device, layout_id, codec_id), digest
+    return load_checkpoint(io.BytesIO(data), device, layout_id, codec_id, bp_contract=bp_contract), digest
 
 
 def checkpoint_model_config(value):

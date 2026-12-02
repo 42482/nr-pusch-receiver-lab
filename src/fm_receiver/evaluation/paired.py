@@ -351,7 +351,8 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
         raise ValueError("Constant columns cannot override metrics")
     records, sources, replay_sources = {}, {}, {}
     for spec in specs:
-        check_receiver_layout(spec.kind, layout.get("layout_version", 1))
+        check_receiver_layout(spec.kind, layout.get("layout_version", 1),
+                              num_tx=layout.get("num_tx", 1), num_rx_ant=layout.get("num_rx_ant", 1))
         record = records[spec.name] = {"kind": spec.kind, "reference": spec.reference}
         key = _OPTIONS[spec.kind]
         if key is not None:

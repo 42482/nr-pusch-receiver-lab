@@ -56,6 +56,11 @@ def require_legacy_layout(layout_version, consumer, support):
         raise ValueError(f"{consumer} requires layout_version=1. {support}")
 
 
+def require_b1_layout(layout_version, num_tx, num_rx_ant):
+    if layout_version == 2 and (num_tx, num_rx_ant) not in ((1, 4), (2, 4), (2, 2)):
+        raise ValueError("B1 requires v2 topology (U,R) in {(1,4), (2,4), (2,2)}")
+
+
 @dataclass(frozen=True)
 class BaselineConfig:
     interpolation: str = "lin"
