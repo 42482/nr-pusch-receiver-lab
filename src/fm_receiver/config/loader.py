@@ -11,6 +11,7 @@ from .schema import (
     ExperimentEvaluationConfig, InnerModelConfig, LinkCheckConfig, LinkConfig, ModelConfig, NrxModelConfig,
     NrxSourceConfig, OuterModelConfig, OverfitConfig, ReceiverConfig, RuntimeConfig, SamplesConfig,
     StageConfig, SystemConfig, TDLConfig, TestsetConfig, TrainingConfig, require_b1_layout, require_legacy_layout,
+    require_nrx_layout,
 )
 
 DEFAULT_LINK_CHECK = Path("configs/link_checks/b0_awgn.toml")
@@ -151,9 +152,11 @@ def _nrx_experiment(raw, label, link, receiver):
     data = _section(ExperimentDataConfig, raw.get("data", {}))
     if data.shard_frames <= 0:
         raise ValueError("data.shard_frames must be positive")
-    evaluation = _section(ExperimentEvaluationConfig, raw.get("evaluation", {}))
-    if not evaluation.testset.strip() or Path(evaluation.testset).is_absolute():
-        raise ValueError("evaluation.testset must be a relative path")
+    evaluation = None
+    if link.system.layout_version == 1 or "evaluation" in raw:
+        evaluation = _section(ExperimentEvaluationConfig, raw.get("evaluation", {}))
+        if not evaluation.testset.strip() or Path(evaluation.testset).is_absolute():
+            raise ValueError("evaluation.testset must be a relative path")
     return Experiment(label, link, receiver, model, training, source, data, evaluation)
 
 
@@ -170,8 +173,8 @@ def load_experiment(path: str | Path, *, for_dataset_export=False) -> tuple[Expe
     link = _validate_link(replace(link, runtime=_section(RuntimeConfig, raw.get("runtime", {}))))
     receiver = _section(ReceiverConfig, raw.get("receiver", {}))
     if receiver.kind == "nrx":
-        if not for_dataset_export:
-            require_legacy_layout(link.system.layout_version, "NRX", "Multi-user NRX support is planned for M5.")
+        system = link.system
+        require_nrx_layout(system.layout_version, system.num_tx, system.num_rx_ant)
         return _nrx_experiment(raw, label, link, receiver), (path, source)
     _table(raw, raw.keys() - nrx_sections, "experiment file")
     if receiver.kind == "b0":

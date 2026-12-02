@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from pathlib import Path
 
-from ..config.schema import require_b1_layout, require_legacy_layout
+from ..config.schema import require_b1_layout, require_legacy_layout, require_nrx_layout
 from ..decoders.tb import bp20_contract
 from ..models.gecct import GroupedECCT
 from ..models.outer import OuterTransformer
@@ -17,14 +17,15 @@ from .nrx import NrxReplayReceiver
 
 _NEURAL_STAGES = {"b1": "outer", "b2": "joint", "decoder": "decoder"}
 _LAYOUT_SUPPORT = {
-    "nrx": ("NRX", "Multi-user NRX support is planned for M5."),
-    **{kind: (f"{kind}/G-ECCT", "G-ECCT supports the 1T1R v1 layout only.") for kind in ("b2", "decoder")},
+    kind: (f"{kind}/G-ECCT", "G-ECCT supports the 1T1R v1 layout only.") for kind in ("b2", "decoder")
 }
 
 
 def check_receiver_layout(kind, layout_version, *, num_tx=1, num_rx_ant=1):
     if kind == "b1":
         require_b1_layout(layout_version, num_tx, num_rx_ant)
+    if kind == "nrx":
+        require_nrx_layout(layout_version, num_tx, num_rx_ant)
     if kind in _LAYOUT_SUPPORT:
         require_legacy_layout(layout_version, *_LAYOUT_SUPPORT[kind])
     if kind in ("kbest", "ep") and layout_version != 2:
@@ -58,7 +59,7 @@ def load_networks(checkpoint_path, components, codec, device, *, hashes=None, sh
 
 def build_receiver(kind, components, codec=None, *, checkpoint=None, device=None,
                    nrx_predictions=None, hashes=None, checkpoint_sha256=None):
-    """Use frame_ids, y, llr and layout_id as NRX replay arguments."""
+    """Use frame_ids, y, llr and layout_id as NRX replay arguments, plus layout and no for v2."""
     adapter = components.adapter
     check_receiver_layout(kind, adapter.layout_version, num_tx=adapter.num_tx, num_rx_ant=adapter.num_rx_ant)
     if kind in ("b0", "nrx", "kbest", "ep"):

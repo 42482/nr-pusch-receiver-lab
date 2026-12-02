@@ -5,8 +5,11 @@ import json
 from pathlib import Path
 
 from .. import provenance
-from ..config.schema import require_legacy_layout
+from ..config.schema import require_nrx_layout
 from ..data.shards import fingerprint, require_legacy_manifest
+
+
+TOPOLOGY_FIELDS = ("layout_version", "num_tx", "num_rx_ant", "ue_table")
 
 
 def _implementation(record):
@@ -19,8 +22,8 @@ def resolve_native_experiment(experiment, root, upstream):
     """Build a JSON-ready descriptor from an NRX experiment and prepared sources."""
     if experiment.receiver.kind != "nrx":
         raise ValueError("The native worker requires an NRX experiment")
-    require_legacy_layout(experiment.link.system.layout_version, "NRX",
-                          "Multi-user NRX support is planned for M5.")
+    system = experiment.link.system
+    require_nrx_layout(system.layout_version, system.num_tx, system.num_rx_ant)
     model = {"name": "NRX-matched", **asdict(experiment.model.nrx)}
     training = experiment.training
     stage, overfit = training.stages["nrx"], training.overfit
@@ -40,12 +43,17 @@ def resolve_native_experiment(experiment, root, upstream):
         "source": source, "sources": {"upstream": str(upstream["upstream"]), "upstream_lock": lock},
         "system_config": experiment.link.to_dict(), "implementation": _implementation(provenance.collect(root)),
     }
+    if system.layout_version == 2:
+        resolved.update(layout_version=2, num_tx=system.num_tx, num_rx_ant=system.num_rx_ant,
+                        ue_table=[asdict(ue) for ue in experiment.link.ue_table])
     # Match what the native process sees, including lists for TOML tuples.
     return json.loads(json.dumps(resolved))
 
 
 def experiment_fingerprint(experiment):
-    require_legacy_manifest(experiment, "NRX experiment", "Multi-user NRX support is planned for M5.")
+    multi_user = experiment.get("layout_version") == 2
+    if not multi_user or "legacy" in experiment:
+        require_legacy_manifest(experiment, "NRX experiment", "Use a v2 NRX descriptor for multi-user data.")
     source = experiment["sources"]
     if "legacy" in experiment:
         # The 11-25 checkpoints include the original implementation in their identity.
@@ -57,6 +65,8 @@ def experiment_fingerprint(experiment):
         value["upstream_lock"] = source["upstream_lock"]
         config = experiment["system_config"]
         value["system_config"] = {key: config[key] for key in ("system", "dmrs")}
+        if multi_user:
+            value.update({key: experiment[key] for key in TOPOLOGY_FIELDS})
     else:
         raise ValueError("Unsupported native NRX experiment format")
     return fingerprint(value)

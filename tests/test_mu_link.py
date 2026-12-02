@@ -325,11 +325,11 @@ class MuGuardTests(unittest.TestCase):
             ("CodingAdapter/G-ECCT.*layout_version=1", lambda: CodingAdapter(adapter.encoder, components.receiver.decoder)),
             ("b2/G-ECCT.*layout_version=1", lambda: build_receiver("b2", components)),
             ("decoder/G-ECCT.*layout_version=1", lambda: build_receiver("decoder", components)),
-            ("NRX.*M5", lambda: build_receiver("nrx", components)),
-            ("NRX replay.*M5", lambda: NrxReplayReceiver(components, None, None, None, adapter.layout_id)),
-            ("NRX.*M5", lambda: resolve_native_experiment(nrx_experiment, ROOT, None)),
-            ("Native NRX.*M5", lambda: Frontend({"system_config": config.to_dict()}, {}, {}, None)),
-            ("Native NRX.*M5", lambda: Frontend({}, {"system_config": config.to_dict()}, {}, None)),
+            ("NRX supports v2 topologies", lambda: build_receiver("nrx", components)),
+            ("NRX supports v2 topologies", lambda: NrxReplayReceiver(components, None, None, None, adapter.layout_id)),
+            ("NRX supports v2 topologies", lambda: resolve_native_experiment(nrx_experiment, ROOT, None)),
+            ("NRX supports v2 topologies", lambda: Frontend({"system_config": config.to_dict()}, {}, {}, None)),
+            ("NRX supports v2 topologies", lambda: Frontend({}, {"system_config": config.to_dict()}, {}, None)),
             ("Hardware.*layout_version=1", lambda: WaveformSpec.from_adapter(adapter)),
             ("Hardware.*layout_version=1", lambda: export_waveform(model, None, None)),
         )
@@ -366,15 +366,17 @@ class MuGuardTests(unittest.TestCase):
                     call()
             self.assertFalse(output.exists())
 
-    def test_experiment_loader_rejects_legacy_only_receivers(self):
+    def test_experiment_loader_rejects_unsupported_topologies(self):
         with tempfile.TemporaryDirectory() as temporary:
             configs = Path(temporary) / "configs"
             configs.mkdir()
-            (configs / "system.toml").write_text(
-                (ROOT / "configs/system/pusch_4prb_mcs9_u1r4.toml").read_text())
             path = configs / "experiment.toml"
-            for kind, error in (("b2", "B2/G-ECCT.*layout_version=1"), ("nrx", "NRX.*M5")):
+            for kind, topology, error in (("b2", "u1r4", "B2/G-ECCT.*layout_version=1"),
+                                          ("nrx", "u2r2", "NRX supports v2 topologies")):
                 with self.subTest(kind=kind):
+                    (configs / "system.toml").write_text(
+                        (ROOT / f"configs/system/pusch_4prb_mcs9_{topology}.toml").read_text())
                     path.write_text(f'label = "test"\nsystem = "system.toml"\n[receiver]\nkind = "{kind}"\n')
-                    with self.assertRaisesRegex(ValueError, error):
-                        load_experiment(path)
+                    for export in (False, True):
+                        with self.assertRaisesRegex(ValueError, error):
+                            load_experiment(path, for_dataset_export=export)

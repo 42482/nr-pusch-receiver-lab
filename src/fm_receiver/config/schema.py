@@ -61,6 +61,11 @@ def require_b1_layout(layout_version, num_tx, num_rx_ant):
         raise ValueError("B1 requires v2 topology (U,R) in {(1,4), (2,4), (2,2)}")
 
 
+def require_nrx_layout(layout_version, num_tx, num_rx_ant):
+    if layout_version != 1 and (layout_version, num_tx, num_rx_ant) not in ((2, 1, 4), (2, 2, 4)):
+        raise ValueError("NRX supports v2 topologies (1,4) and (2,4), and the v1 layout")
+
+
 @dataclass(frozen=True)
 class BaselineConfig:
     interpolation: str = "lin"

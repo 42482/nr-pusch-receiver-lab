@@ -55,7 +55,11 @@ def parse_receiver(value):
 
 def _prediction_entries(path, dataset_sha256, manifest):
     recorded = shards.read_json(path / "manifest.json")
-    shards.require_legacy_manifest(recorded, "NRX predictions", "Multi-user prediction replay is planned for M5.")
+    if manifest.get("layout_version") == 2:
+        if any(recorded.get(key) != manifest[key] for key in shards.MU_LAYOUT_FIELDS):
+            raise ValueError("NRX prediction layout or ordered UE table differs")
+    else:
+        shards.require_legacy_manifest(recorded, "NRX predictions", "Use a v2 dataset for multi-user replay.")
     if (recorded.get("status") != "completed" or recorded.get("dataset_sha256") != dataset_sha256
             or recorded.get("layout_id") != manifest["layout_id"]):
         raise ValueError("Predictions belong to another/incomplete dataset or layout")
@@ -88,7 +92,9 @@ def _point_batches(directory, entries, manifest, replay_sources, components, all
             pred = predictions[entry["observations"]]
             file = shards.verify_file(path, pred["predictions"], pred["sha256"])
             llr = shards.predictions(file, ids, layout, layout_id)["llr"]
-            replays[name] = build_receiver("nrx", components, nrx_predictions=(ids, y, llr, layout_id))
+            replay = (dict(frame_ids=ids, y=y, llr=llr, layout_id=layout_id, layout=layout, no=no)
+                      if multi_user else (ids, y, llr, layout_id))
+            replays[name] = build_receiver("nrx", components, nrx_predictions=replay)
         start = 0
         while start < len(ids):
             stop = min(start + remaining, len(ids))

@@ -15,12 +15,14 @@ import time
 from types import SimpleNamespace
 import numpy as np
 
-from ..data.shards import (Reader, dataset, empty_output, load_npz, read_json, read_manifest,
+from ..config.schema import require_nrx_layout
+from ..data.shards import (MU_LAYOUT_FIELDS, Reader, dataset, empty_output, load_npz, read_json, read_manifest,
                            require_legacy_manifest, save_npz, sha256, verify_file, write_json, writer_lock)
+from ..evaluation.metrics import ue_labels
 from ..paths import output_path, require_empty_output
 from ..provenance import changed_files
 from .environment import validate
-from .experiment import (experiment_fingerprint, implementation_record,
+from .experiment import (TOPOLOGY_FIELDS, experiment_fingerprint, implementation_record,
                          validate_source_change)
 
 
@@ -57,8 +59,21 @@ def configure(root, seed, device):
 
 class Frontend:
     def __init__(self, experiment, metadata, grid, tf):
-        for manifest in (experiment, metadata):
-            require_legacy_manifest(manifest, "Native NRX", "Multi-user NRX support is planned for M5.")
+        for record in (experiment, metadata):
+            system = record.get("system_config", {}).get("system", {})
+            require_nrx_layout(system.get("layout_version", 1), system.get("num_tx", 1), system.get("num_rx_ant", 1))
+        self.layout_version = experiment.get("layout_version", 1)
+        self.num_tx, self.num_rx_ant = 1, 1
+        if self.layout_version == 2:
+            if (experiment.get("format") != 2 or "legacy" in experiment
+                    or metadata.get("layout_version") != 2
+                    or any(experiment.get(key) != metadata[key] for key in TOPOLOGY_FIELDS)):
+                raise ValueError("NRX experiment and dataset topology or ordered UE table differ")
+            self.layout = {key: metadata[key] for key in MU_LAYOUT_FIELDS}
+            self.num_tx, self.num_rx_ant = self.layout["num_tx"], self.layout["num_rx_ant"]
+        else:
+            for record in (experiment, metadata):
+                require_legacy_manifest(record, "Native NRX", "Use a v2 NRX descriptor for multi-user data.")
         self.tf = tf
         from sionna.nr import PUSCHConfig, PUSCHTransmitter, PUSCHLSChannelEstimator
         from sionna.mimo import StreamManagement
@@ -77,37 +92,54 @@ class Frontend:
         if any(c[key] != dataset_config[key] for key in ("system", "dmrs")):
             raise ValueError("NRX experiment and dataset system or DMRS settings differ")
         s, d = c["system"], c["dmrs"]
-        pc = PUSCHConfig()
-        for name, value in {"n_size_grid": s["n_size_bwp"], "subcarrier_spacing": s["subcarrier_spacing_khz"],
-                            "cyclic_prefix": s["cyclic_prefix"], "n_cell_id": s["n_cell_id"],
-                            "slot_number": s["slot_number"], "frame_number": s["frame_number"]}.items():
-            setattr(pc.carrier, name, value)
-        pc.n_size_bwp = s["n_size_bwp"]
-        pc.n_start_bwp = 0
-        pc.num_antenna_ports = pc.num_layers = 1
-        pc.precoding = "non-codebook"
-        pc.symbol_allocation = [0, s["num_ofdm_symbols"]]
-        pc.mapping_type = d["mapping_type"]
-        pc.n_rnti = s["n_rnti"]
-        pc.tb.mcs_table, pc.tb.mcs_index = s["mcs_table"], s["mcs_index"]
-        pc.tb.n_id = s["n_cell_id"]
-        for name in ("config_type", "type_a_position", "length", "additional_position", "num_cdm_groups_without_data", "n_scid"):
-            setattr(pc.dmrs, name, d[name])
-        pc.dmrs.dmrs_port_set = [d["port"]]
-        pc.dmrs.n_id = [s["n_cell_id"], s["n_cell_id"]]
-        pc.check_config()
-        tx = PUSCHTransmitter(pc, return_bits=False, output_domain="freq")
+        ue_table = experiment["ue_table"] if self.layout_version == 2 else [
+            {"n_rnti": s["n_rnti"], "tb_n_id": s["n_cell_id"], "port": d["port"],
+             "dmrs_n_id": [s["n_cell_id"], s["n_cell_id"]], "n_scid": d["n_scid"]}]
+        pcs = []
+        for ue in ue_table:
+            pc = PUSCHConfig()
+            for name, value in {"n_size_grid": s["n_size_bwp"], "subcarrier_spacing": s["subcarrier_spacing_khz"],
+                                "cyclic_prefix": s["cyclic_prefix"], "n_cell_id": s["n_cell_id"],
+                                "slot_number": s["slot_number"], "frame_number": s["frame_number"]}.items():
+                setattr(pc.carrier, name, value)
+            pc.n_size_bwp = s["n_size_bwp"]
+            pc.n_start_bwp = 0
+            pc.num_antenna_ports = pc.num_layers = 1
+            pc.precoding = "non-codebook"
+            pc.symbol_allocation = [0, s["num_ofdm_symbols"]]
+            pc.mapping_type = d["mapping_type"]
+            pc.n_rnti = ue["n_rnti"]
+            pc.tb.mcs_table, pc.tb.mcs_index = s["mcs_table"], s["mcs_index"]
+            pc.tb.n_id = ue["tb_n_id"]
+            for name in ("config_type", "type_a_position", "length", "additional_position", "num_cdm_groups_without_data"):
+                setattr(pc.dmrs, name, d[name])
+            pc.dmrs.n_scid = ue["n_scid"]
+            pc.dmrs.dmrs_port_set = [ue["port"]]
+            pc.dmrs.n_id = ue["dmrs_n_id"]
+            pc.check_config()
+            pcs.append(pc)
+        tx = PUSCHTransmitter(pcs if self.layout_version == 2 else pcs[0], return_bits=False, output_domain="freq")
         rg = tx.resource_grid
         type_grid = rg.build_type_grid().numpy()
-        np.testing.assert_array_equal(type_grid, grid["type_grid"])
-        np.testing.assert_allclose(rg.pilot_pattern.pilots.numpy(), grid["pilots"], rtol=0, atol=1e-6)
-        indices = np.argwhere(type_grid[0, 0] == 0)
-        np.testing.assert_array_equal(indices, grid["data_re_indices"])
-        params = SimpleNamespace(mcs_index=[s["mcs_index"]], transmitters=[tx], pusch_configs=[[pc]],
-                                  mask_pilots=False, num_rx_antennas=1,
-                                  sm=StreamManagement(np.ones((1, 1), dtype=int), 1))
+        pilots = rg.pilot_pattern.pilots.numpy()
+        if self.layout_version == 2:
+            indices = np.stack([np.argwhere(user_grid[0] == 0) for user_grid in type_grid])
+            for name, actual, dtype in (("type_grid", type_grid, "<i4"), ("pilots", pilots, "<c8"),
+                                        ("data_re_indices", indices, "<i8")):
+                expected = grid[name]
+                if actual.shape != expected.shape or np.asarray(actual, dtype=dtype).tobytes() != (
+                        np.asarray(expected, dtype=dtype).tobytes()):
+                    raise ValueError(f"NRX {name} bytes differ from the dataset layout")
+        else:
+            np.testing.assert_array_equal(type_grid, grid["type_grid"])
+            np.testing.assert_allclose(pilots, grid["pilots"], rtol=0, atol=1e-6)
+            indices = np.argwhere(type_grid[0, 0] == 0)
+            np.testing.assert_array_equal(indices, grid["data_re_indices"])
+        params = SimpleNamespace(mcs_index=[s["mcs_index"]], transmitters=[tx], pusch_configs=[pcs],
+                                  mask_pilots=False, num_rx_antennas=self.num_rx_ant,
+                                  sm=StreamManagement(np.ones((1, self.num_tx), dtype=int), 1))
         m = experiment["model"]
-        kwargs = dict(max_num_tx=1, num_it=m["iterations"], d_s=m["state_dim"],
+        kwargs = dict(max_num_tx=self.num_tx, num_it=m["iterations"], d_s=m["state_dim"],
                       num_units_init=m["init_units"], num_units_agg=m["aggregate_units"],
                       num_units_state=m["state_units"], num_units_readout=m["readout_units"],
                       layer_demappers=None, layer_type_dense="dense", layer_type_conv=m["convolution"],
@@ -121,30 +153,34 @@ class Frontend:
         self.indices = indices
         self.layout_id = metadata["layout_id"]
         layout = metadata["layout"]
-        symbols, fft_size, bits_per_symbol = (layout[key] for key in
-                                              ("num_ofdm_symbols", "fft_size", "num_bits_per_symbol"))
+        self.symbols, self.fft_size, bits_per_symbol = (layout[key] for key in
+                                                       ("num_ofdm_symbols", "fft_size", "num_bits_per_symbol"))
         self.num_coded_bits = layout["num_coded_bits"]
-        marker = np.arange(symbols * fft_size * bits_per_symbol, dtype=np.float32).reshape(
-            1, 1, 1, symbols, fft_size, bits_per_symbol)
-        mapped = self.inference._rg_demapper(tf.constant(marker)).numpy().reshape(1, 1, -1)
-        expected = marker[0, 0, 0, indices[:, 0], indices[:, 1]].reshape(1, 1, -1)
+        marker = np.arange(self.num_tx * self.symbols * self.fft_size * bits_per_symbol, dtype=np.float32).reshape(
+            1, 1, self.num_tx, self.symbols, self.fft_size, bits_per_symbol)
+        mapped = self.inference._rg_demapper(tf.constant(marker)).numpy().reshape(1, self.num_tx, -1)
+        ordered_indices = indices if self.layout_version == 2 else indices[None]
+        expected = np.stack([marker[0, 0, ue, coords[:, 0], coords[:, 1]].reshape(-1)
+                             for ue, coords in enumerate(ordered_indices)])[None]
         np.testing.assert_array_equal(mapped, expected)
         self._compiled_predict = tf.function(self._predict, input_signature=[
-            tf.TensorSpec([None, 1, 1, symbols, fft_size], tf.complex64)])
+            tf.TensorSpec([None, 1, self.num_rx_ant, self.symbols, self.fft_size], tf.complex64)])
 
     def inputs(self, y):
         tf = self.tf
         y = tf.convert_to_tensor(y, tf.complex64)
         h, _ = self.estimator([y, tf.constant(.1, tf.float32)])
-        h = tf.transpose(h[:, 0, :, :1, 0], [0, 2, 4, 3, 1])
+        h = tf.transpose(h[:, 0, :, :self.num_tx, 0], [0, 2, 4, 3, 1])
+        size = tf.shape(y)[0]
+        # Upstream layout for every topology: [Re(h_0..h_{R-1}), Im(h_0..h_{R-1})] on the last axis.
         h = tf.concat([tf.math.real(h), tf.math.imag(h)], -1)
-        return y, h, tf.ones([tf.shape(y)[0], 1], tf.float32)
+        return y, h, tf.ones([size, self.num_tx], tf.float32)
 
     def loss(self, y, bits):
         tf = self.tf
         y, h, active = self.inputs(y)
         loss, _ = self.training((y, h, active, [tf.cast(bits, tf.float32)], None,
-                                 tf.ones([tf.shape(y)[0], 1, 1], tf.float32)), [0])
+                                 tf.ones([tf.shape(y)[0], self.num_tx, 1], tf.float32)), [0])
         return loss / self.iterations
 
     def sync(self):
@@ -152,6 +188,8 @@ class Frontend:
 
     def _predict(self, y):
         llr, _ = self.inference(self.inputs(y), [0])
+        if self.layout_version == 2:
+            llr = self.tf.ensure_shape(llr, [None, self.num_tx, self.num_coded_bits])
         return llr
 
     def predict(self, y):
@@ -176,6 +214,8 @@ def predict_dataset(frontend, path, output, checkpoint_id, implementation):
     manifest = {"status": "running", "layout_id": frontend.layout_id,
                 "dataset_sha256": sha256(path / "manifest.json"), "checkpoint": checkpoint_id, "shards": [],
                 **implementation}
+    if getattr(frontend, "layout_version", 1) == 2:
+        manifest.update(frontend.layout)
     write_json(output / "manifest.json", manifest)
     filenames = set()
     for shard, obs, _ in dataset(path):
@@ -198,11 +238,12 @@ def predict_dataset(frontend, path, output, checkpoint_id, implementation):
 
 
 def check_logits(frontend, logits, size):
-    if logits.shape != (size, 1, frontend.num_coded_bits) or not np.isfinite(logits).all():
+    users = frontend.num_tx if getattr(frontend, "layout_version", 1) == 2 else 1
+    if logits.shape != (size, users, frontend.num_coded_bits) or not np.isfinite(logits).all():
         raise ValueError("NRX output contract differs")
 
 
-def gate_counts(root, validation, predictions, output):
+def gate_counts(root, validation, predictions, output, *, ue_table=None):
     # Each gate evaluates fresh predictions and requires a fresh evaluator output directory.
     with tempfile.TemporaryDirectory(prefix="gate-", dir=output) as temporary:
         directory = Path(temporary) / "counts"
@@ -210,10 +251,34 @@ def gate_counts(root, validation, predictions, output):
                    "--dataset", str(validation), "--receiver", f"nrx=nrx:predictions={predictions}",
                    "--output", str(directory), "--device", "cpu"]
         subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
-        row, = read_json(directory / "metrics.json")
-        if row["receiver"] != "nrx":
-            raise ValueError("Expected NRX gate counts")
-        return {key: row[key] for key in ("bit_errors", "block_errors", "crc_failures", "total_blocks")}
+        rows = read_json(directory / "metrics.json")
+        keys = ("bit_errors", "block_errors", "crc_failures", "total_blocks")
+        if ue_table is None:
+            row, = rows
+            if row["receiver"] != "nrx":
+                raise ValueError("Expected NRX gate counts")
+            return {key: row[key] for key in keys}
+        counts = []
+        for row, labels in zip(rows, ue_labels(ue_table), strict=True):
+            if row["receiver"] != "nrx" or any(row[key] != label for key, label in labels.items()):
+                raise ValueError("NRX gate counts differ from the ordered UE table")
+            counts.append({key: row[key] for key in keys})
+        overall, *per_ue = counts
+        return overall | {"per_ue": per_ue}
+
+
+def overfit_passed(metrics, overfit, users=None):
+    if metrics is None:
+        return False
+    frames = overfit["frames"]
+    error_keys = ("bit_errors", "block_errors", "crc_failures")
+    if users is None:
+        return (metrics["mapper_ber"] <= overfit["mapper_ber_max"] and metrics["total_blocks"] == frames
+                and all(metrics[key] == 0 for key in error_keys))
+    return (metrics["total_blocks"] == frames * users and all(metrics[key] == 0 for key in error_keys)
+            and len(metrics["per_ue"]) == users
+            and all(ue["mapper_ber"] <= overfit["mapper_ber_max"] and ue["total_blocks"] == frames
+                    and all(ue[key] == 0 for key in error_keys) for ue in metrics["per_ue"]))
 
 
 def train(args, root, experiment, frontend, train_data, tf, implementation):
@@ -227,8 +292,12 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
     options = experiment["training"]
     output = args.output
     validation = Reader(args.validation)
-    if validation.manifest["layout_id"] != frontend.layout_id:
+    multi_user = getattr(frontend, "layout_version", 1) == 2
+    if (validation.manifest["layout_id"] != frontend.layout_id
+            or validation.manifest.get("layout_version", 1) != (2 if multi_user else 1)
+            or multi_user and any(validation.manifest[key] != value for key, value in frontend.layout.items())):
         raise ValueError("NRX training and validation dataset layouts differ")
+    ue_table = frontend.layout["ue_table"] if multi_user else None
     batch_size = options["batch_size"]
     inputs = {"training": train_data.manifest, "validation": validation.manifest}
     for role, manifest in inputs.items():
@@ -255,6 +324,13 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
     identity = {"experiment": experiment_fingerprint(experiment), "seed": args.seed, "overfit": args.overfit,
                 "training_data": sha256(args.dataset / "manifest.json"),
                 "validation_data": sha256(args.validation / "manifest.json")}
+    if multi_user and args.overfit:
+        recorded = train_data.manifest["identity"]
+        schedule = recorded.get("data", {}).get("overfit_config", {})
+        if (identity["training_data"] != identity["validation_data"] or recorded.get("kind") != "overfit"
+                or train_data.manifest["frames"] != overfit["frames"]
+                or any(schedule.get(key) != overfit[key] for key in ("frames", "channel", "snr_db", "seed_base"))):
+            raise ValueError("NRX-MU requires the configured fixed overfit dataset for training and validation")
     state_path = output / "manifest.json"
     pointer_path = output / "resume.json"
     previous = {}
@@ -341,9 +417,7 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
     write_json(state_path, state)
 
     def gate_passed(metrics):
-        return (metrics is not None and metrics["mapper_ber"] <= overfit["mapper_ber_max"]
-                and metrics["total_blocks"] == overfit["frames"]
-                and all(metrics[k] == 0 for k in ("bit_errors", "block_errors", "crc_failures")))
+        return overfit_passed(metrics, overfit, frontend.num_tx if multi_user else None)
 
     def save(improved=False, validation=None):
         nonlocal best_path, best_hashes, committed_step
@@ -427,22 +501,46 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
             if step % interval == 0 or step == limits:
                 frontend.sync()
                 total_loss, errors, total_bits = 0., 0, 0
+                if multi_user:
+                    total_loss = np.zeros(frontend.num_tx, dtype=np.float64)
+                    errors = np.zeros(frontend.num_tx, dtype=np.int64)
                 frames = validation.manifest["frames"]
                 for offset in range(0, frames, micro):
                     obs, truth = validation.fetch(offset, min(micro, frames - offset))
                     logits = frontend.predict(obs["y"])
                     targets = tf.constant(truth["mapper_bits"], tf.float32)
-                    total_loss += float(tf.reduce_sum(tf.nn.sigmoid_cross_entropy_with_logits(labels=targets, logits=logits)))
-                    errors += int(tf.reduce_sum(tf.cast(tf.not_equal(logits > 0, targets > 0), tf.int64)))
-                    total_bits += int(np.prod(targets.shape))
-                value = total_loss / total_bits
+                    bce = tf.nn.sigmoid_cross_entropy_with_logits(labels=targets, logits=logits)
+                    if multi_user:
+                        total_loss += tf.reduce_sum(bce, axis=(0, 2)).numpy()
+                        mismatches = tf.cast(tf.not_equal(logits > 0, targets > 0), tf.int64)
+                        errors += tf.reduce_sum(mismatches, axis=(0, 2)).numpy()
+                        total_bits += int(targets.shape[0] * targets.shape[2])
+                    else:
+                        total_loss += float(tf.reduce_sum(bce))
+                        errors += int(tf.reduce_sum(tf.cast(tf.not_equal(logits > 0, targets > 0), tf.int64)))
+                        total_bits += int(np.prod(targets.shape))
+                if multi_user:
+                    value = float(total_loss.mean() / total_bits)
+                    metrics = {"mapper_bce": value, "mapper_ber": float(errors.mean() / total_bits),
+                               "per_ue": [label | {"mapper_bce": float(bce / total_bits),
+                                                   "mapper_ber": float(error / total_bits)}
+                                          for label, bce, error in zip(ue_labels(ue_table)[1:], total_loss, errors,
+                                                                       strict=True)]}
+                else:
+                    value = total_loss / total_bits
+                    metrics = {"mapper_bce": value, "mapper_ber": errors / total_bits}
                 improved = score is None or value < score
                 score, stale = (value, 0) if improved else (score, stale + 1)
-                metrics = {"mapper_bce": value, "mapper_ber": errors / total_bits}
                 if args.overfit:
                     prediction_path = output / "gate_predictions"
                     predict_dataset(frontend, args.validation, prediction_path, f"step-{step}", implementation)
-                    metrics.update(gate_counts(root, args.validation, prediction_path, output))
+                    if multi_user:
+                        counts = gate_counts(root, args.validation, prediction_path, output, ue_table=ue_table)
+                        for ue, ue_counts in zip(metrics["per_ue"], counts.pop("per_ue"), strict=True):
+                            ue.update(ue_counts)
+                        metrics.update(counts)
+                    else:
+                        metrics.update(gate_counts(root, args.validation, prediction_path, output))
                 save(improved, metrics)
                 state.update(step=step, validation=metrics, best_score=score, microbatch=micro,
                              elapsed_seconds=elapsed + time.monotonic() - started, heartbeat_epoch=time.time())
@@ -504,8 +602,7 @@ def main(root):
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     experiment = read_json(args.experiment)
-    require_legacy_manifest(experiment, "Native NRX", "Multi-user NRX support is planned for M5.")
-    metadata = read_manifest(args.dataset, consumer="Native NRX", support="Multi-user NRX support is planned for M5.")
+    metadata = read_manifest(args.dataset)
     source = Path(experiment["sources"]["upstream"])
     if not source.is_absolute():
         experiment["sources"]["upstream"] = str(args.experiment.resolve().parent / source)

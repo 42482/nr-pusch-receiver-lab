@@ -3,7 +3,7 @@
 from dataclasses import dataclass, fields, replace
 
 from ..config import Experiment, OverfitConfig, StageConfig
-from ..config.schema import require_b1_layout, require_legacy_layout
+from ..config.schema import require_b1_layout, require_legacy_layout, require_nrx_layout
 
 
 @dataclass(frozen=True)
@@ -31,7 +31,7 @@ def check_training_layout(experiment, stage):
     elif stage == "outer":
         require_b1_layout(version, system.num_tx, system.num_rx_ant)
     elif stage == "nrx":
-        require_legacy_layout(version, "NRX training", "Multi-user NRX support is planned for M5.")
+        require_nrx_layout(version, system.num_tx, system.num_rx_ant)
 
 
 @dataclass(frozen=True, kw_only=True)

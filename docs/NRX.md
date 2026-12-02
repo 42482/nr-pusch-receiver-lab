@@ -65,8 +65,46 @@ bash scripts/run_jobs.sh start --pipeline configs/pipelines/nrx_matched.toml
   `llr:float32[B,1,编码比特数]`，预测 manifest 绑定数据集 manifest 的 SHA256。主环境回放时核对帧号、原始观测与布局后才译码。
 - 启动时核对两版 Sionna 的资源类型网格、DMRS 复数值与数据 RE 坐标，并用位置标记验证原生 demapper 的位序；形状来自数据集布局。
 - 原生实验描述（`experiment.json`）由 `nrx_prepare.py` 从实验配置生成（format 2）。TF 检查点按描述的指纹识别：
-  format 2 的指纹只含模型、训练、数据、标签与上游源码；11-25 的历史描述沿用原公式，因此历史检查点仍可直接推理
+  v1 布局的 format 2 指纹绑定模型、训练、数据、标签、系统/DMRS 配置与上游源码；11-25 的历史描述沿用原公式，因此历史检查点仍可直接推理
   （golden G9 验证输出与历史预测逐位相同）。训练遇到实现变化默认拒绝，`--allow-source-change` 放行并记录；推理只记录差异。
+
+## NRX-MU
+
+[单 UE、四接收天线](../configs/experiments/nrx_mu_u1r4.toml)与[双 UE、四接收天线](../configs/experiments/nrx_mu_u2r4.toml)
+使用 `layout_version=2`。模型与训练超参沿用 NRX-matched。训练和验证暂用各半的 AWGN-MU 与 TDL-A，
+每个生成批的 Es/N0 从 [-4, 12] dB 均匀抽样。正式 M5 测试集待标定。
+
+- `make_dataset.py --stage nrx --kind train|validation|overfit` 导出 schema 2。标签是主环境 Mapper 实际接收的加扰后比特
+  `[B,U,1248]`。实验指纹额外绑定布局版本、`num_tx`、`num_rx_ant` 和有序 UE 表。
+- TF 推理签名接收 `complex64[B,1,R,T,F]` 的 y。worker 按 UE 表构建 PUSCH 配置列表，并逐字节核对资源类型、pilots 和数据 RE 坐标。
+  最近邻 LS 结果按 `[B,U,F,T,2R]` 排列，其中 `F=48`、`T=14`，最后一轴与上游和单天线路径相同，
+  先放各天线实部、再放各天线虚部：`[Re(h₀), …, Re(h_{R−1}), Im(h₀), …, Im(h_{R−1})]`。active mask `[B,U]` 与训练 MCS mask `[B,U,1]` 均全 1。
+- 预测分片的 `llr` 为 `float32[B,U,1248]`。回放校验数据集 manifest 的 SHA256、布局 ID、有序 UE 表、分片与帧号，
+  然后使用公共 BP20 逐 UE 译码。验证日志按总体和各 UE 报告 Mapper BCE/BER，最佳检查点按总体 Mapper BCE 选择。
+- 固定帧门槛使用同一份 64 帧 AWGN-MU 数据训练与验证，Es/N0 为 2 dB，最多 4000 步。
+  每个 UE 的 Mapper BER 须 ≤ 1e-3，且全部 `64×U` 个 TB 须逐比特正确并通过 CRC。
+
+在仓库根目录运行两个拓扑的 GPU 门槛（种子 42）。`CUDA_VISIBLE_DEVICES` 选择一块 GPU。
+
+```bash
+set -e
+PY=./.conda/fm-receiver/bin/python
+NRX=./.conda/nrx-reference/bin/python
+NV="$PWD/.conda/nrx-reference/lib/python3.10/site-packages/nvidia/cuda_nvcc"
+export PATH="$NV/bin:$PATH" XLA_FLAGS="--xla_gpu_cuda_data_dir=$NV"
+export CUDA_VISIBLE_DEVICES=0
+run="results/nrx-mu-overfit/$(date -u +%Y%m%dT%H%M%SZ)-seed42"
+for topology in u1r4 u2r4; do
+    config="configs/experiments/nrx_mu_${topology}.toml"
+    out="$run/$topology"
+    "$PY" -I scripts/nrx_prepare.py --experiment "$config" --output "$out/experiment.json"
+    "$PY" -I scripts/make_dataset.py --experiment "$config" --stage nrx --seed 42 \
+        --kind overfit --device cpu --output "$out/data"
+    "$NRX" -I scripts/nrx_worker.py train --experiment "$out/experiment.json" \
+        --dataset "$out/data" --validation "$out/data" --output "$out/train" \
+        --seed 42 --device cuda --overfit
+done
+```
 
 ## 11-25 运行
 
