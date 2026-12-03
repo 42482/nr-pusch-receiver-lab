@@ -24,7 +24,7 @@ STAGES = {
 }
 
 CHECKPOINT_NETWORKS = ("outer", "inner", "md")
-MD_FIXTURE_SNR_DB = {9: 20., 16: 16., 22: 22.}
+MD_FIXTURE_SNR_DB = {9: 20., 16: 16., 22: 28.}
 
 
 def check_training_layout(experiment, stage):

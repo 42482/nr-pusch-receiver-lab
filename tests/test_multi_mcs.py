@@ -201,7 +201,7 @@ class MultiMcsTests(unittest.TestCase):
             with self.subTest(mcs=mcs, users=users):
                 exp = experiment("md_pdp", mcs, users)
                 options = TrainOptions.from_experiment(exp, "md", 42, overfit=True)
-                self.assertEqual(options.overfit_config.snr_db, {16: 16., 22: 22.}[mcs])
+                self.assertEqual(options.overfit_config.snr_db, {16: 16., 22: 28.}[mcs])
                 model = E2EModel(exp.link, "cpu", 42)
                 md = MdReceiver(model.components, MdModelConfig("pdp"))
                 batch = TrainingData(model, options).batch(0, 0, options.microbatch, validation=True)

@@ -15,7 +15,7 @@ gradient_clip = 1.0
 [training.overfit]
 frames = 64
 channel = "awgn"
-snr_db = 22.0
+snr_db = 28.0
 seed_base = 100000
 max_steps = 200
 eval_interval = 200
