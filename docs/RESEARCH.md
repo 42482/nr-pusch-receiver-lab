@@ -130,6 +130,18 @@ TDL-A 上的 x10（总体，两个种子）：
 - 在 Double-TDL 的 400 Hz 链路上，所有接收机的 BLER 都停在 0.35–0.62。
 [报告与计数](../reports/mu-baseline-20261202T085030Z/README.md)
 
+### 3.7 信道估计与检测的分解、模型驱动信道估计（2026-12-03）
+
+在 M5 的链路上比较了三类接收机：4 种信道估计（LS、稳健 LMMSE、TDL-A 统计 LMMSE、理想 CSI）× 2 种检测器（LMMSE、K-best）；
+三个模型驱动接收机（MD-CAL、MD-PDP、MD-CNN，336–1731 个参数，只在 TDL-A 上训练）；M5 的 B1-MU 与 NRX-MU。
+
+- B1-MU 只比"TDL-A 统计 LMMSE-CE + K-best"好 0.1–0.2 dB，增益主要来自学到信道统计量。
+- MD-PDP（400 个参数）用 Mapper BCE 端到端学出功率时延谱，性能与已知真实统计量的 LMMSE-CE 持平。学到的平均时延为 90 ns，真实值为 88.8 ns。
+- 只校准软信息（MD-CAL）没有增益。
+- 时延谱失配（TDL-C 300 ns）时，学到 TDL-A 统计量的接收机退化 0.4–0.7 dB，MD-CNN 和 NRX 只退化 0.1–0.2 dB。
+- Double-TDL 上理想 CSI 的 BLER 为 0，误块平台完全来自信道估计跟不上时变，这是 C 阶段数据辅助重估计的动机。
+[报告与计数](../reports/b-detect-20261202T185632Z/README.md)
+
 ## 4. 下一步
 
 **P1 定位 B2 退化。** 固定同一批开发集 LLR 与标签，让 BP、独立 G-ECCT、联合 G-ECCT 分别解码，输入分别取传统软检测

@@ -1,0 +1,238 @@
+topology,channel,metric,a,b,ue,port,rnti,group,two_repeats_detected
+u2r4,tdl-a,x10 (dB),robust-lmmse,ls-lmmse,,,,Q1 lmmse CE ladder,True
+u2r4,tdl-a,x10 (dB),stats-lmmse,robust-lmmse,,,,Q1 lmmse CE ladder,True
+u2r4,tdl-a,x10 (dB),genie-lmmse,stats-lmmse,,,,Q1 lmmse CE ladder,True
+u2r4,tdl-a,x10 (dB),robust-kbest,ls-kbest,,,,Q1 kbest CE ladder,True
+u2r4,tdl-a,x10 (dB),stats-kbest,robust-kbest,,,,Q1 kbest CE ladder,True
+u2r4,tdl-a,x10 (dB),genie-kbest,stats-kbest,,,,Q1 kbest CE ladder,True
+u2r4,tdl-a,x10 (dB),ls-kbest,ls-lmmse,,,,Q1 detector gain,True
+u2r4,tdl-a,x10 (dB),robust-kbest,robust-lmmse,,,,Q1 detector gain,True
+u2r4,tdl-a,x10 (dB),stats-kbest,stats-lmmse,,,,Q1 detector gain,True
+u2r4,tdl-a,x10 (dB),genie-kbest,genie-lmmse,,,,Q1 detector gain,True
+u2r4,tdl-a,x10 (dB),b1,stats-kbest,,,,Q1 anchors,True
+u2r4,tdl-a,x10 (dB),nrx,stats-kbest,,,,Q1 anchors,True
+u2r4,tdl-a,x10 (dB),md-cal,ls-lmmse,,,,Q2 main,True
+u2r4,tdl-a,x10 (dB),md-pdp,md-pdp-init,,,,Q2 main,True
+u2r4,tdl-a,x10 (dB),md-pdp,ls-lmmse,,,,Q2 main,True
+u2r4,tdl-a,x10 (dB),md-pdp,stats-lmmse,,,,Q2 main,False
+u2r4,tdl-a,x10 (dB),md-cnn,ls-lmmse,,,,Q2 main,True
+u2r4,tdl-a,x10 (dB),md-cnn,md-cal,,,,Q2 main,True
+u2r4,tdl-a,x10 (dB),md-cnn,md-pdp,,,,Q2 main,True
+u2r4,tdl-a,x10 (dB),b1,md-pdp,,,,Q2 main,True
+u2r4,tdl-a,x10 (dB),b1,md-cnn,,,,Q2 main,True
+u2r4,tdl-a,x10 (dB),md-pdp-kbest,stats-kbest,,,,Q2 K-best transfer,True
+u2r4,tdl-a,x10 (dB),md-cnn-kbest,stats-kbest,,,,Q2 K-best transfer,True
+u2r4,tdl-c300,x10 (dB),robust-lmmse,ls-lmmse,,,,Q1 lmmse CE ladder,True
+u2r4,tdl-c300,x10 (dB),stats-lmmse,robust-lmmse,,,,Q1 lmmse CE ladder,True
+u2r4,tdl-c300,x10 (dB),genie-lmmse,stats-lmmse,,,,Q1 lmmse CE ladder,True
+u2r4,tdl-c300,x10 (dB),robust-kbest,ls-kbest,,,,Q1 kbest CE ladder,True
+u2r4,tdl-c300,x10 (dB),stats-kbest,robust-kbest,,,,Q1 kbest CE ladder,True
+u2r4,tdl-c300,x10 (dB),genie-kbest,stats-kbest,,,,Q1 kbest CE ladder,True
+u2r4,tdl-c300,x10 (dB),ls-kbest,ls-lmmse,,,,Q1 detector gain,True
+u2r4,tdl-c300,x10 (dB),robust-kbest,robust-lmmse,,,,Q1 detector gain,True
+u2r4,tdl-c300,x10 (dB),stats-kbest,stats-lmmse,,,,Q1 detector gain,True
+u2r4,tdl-c300,x10 (dB),genie-kbest,genie-lmmse,,,,Q1 detector gain,True
+u2r4,tdl-c300,x10 (dB),b1,stats-kbest,,,,Q1 anchors,False
+u2r4,tdl-c300,x10 (dB),nrx,stats-kbest,,,,Q1 anchors,True
+u2r4,tdl-c300,x10 (dB),md-cal,ls-lmmse,,,,Q2 main,False
+u2r4,tdl-c300,x10 (dB),md-pdp,md-pdp-init,,,,Q2 main,True
+u2r4,tdl-c300,x10 (dB),md-pdp,ls-lmmse,,,,Q2 main,True
+u2r4,tdl-c300,x10 (dB),md-pdp,stats-lmmse,,,,Q2 main,True
+u2r4,tdl-c300,x10 (dB),md-cnn,ls-lmmse,,,,Q2 main,True
+u2r4,tdl-c300,x10 (dB),md-cnn,md-cal,,,,Q2 main,True
+u2r4,tdl-c300,x10 (dB),md-cnn,md-pdp,,,,Q2 main,True
+u2r4,tdl-c300,x10 (dB),b1,md-pdp,,,,Q2 main,True
+u2r4,tdl-c300,x10 (dB),b1,md-cnn,,,,Q2 main,True
+u2r4,tdl-c300,x10 (dB),md-pdp-kbest,stats-kbest,,,,Q2 K-best transfer,True
+u2r4,tdl-c300,x10 (dB),md-cnn-kbest,stats-kbest,,,,Q2 K-best transfer,False
+u2r4,double-tdl,mean BLER,robust-lmmse,ls-lmmse,,,,Q1 lmmse CE ladder,True
+u2r4,double-tdl,mean BLER,stats-lmmse,robust-lmmse,,,,Q1 lmmse CE ladder,True
+u2r4,double-tdl,mean BLER,genie-lmmse,stats-lmmse,,,,Q1 lmmse CE ladder,True
+u2r4,double-tdl,mean BLER,robust-kbest,ls-kbest,,,,Q1 kbest CE ladder,True
+u2r4,double-tdl,mean BLER,stats-kbest,robust-kbest,,,,Q1 kbest CE ladder,True
+u2r4,double-tdl,mean BLER,genie-kbest,stats-kbest,,,,Q1 kbest CE ladder,True
+u2r4,double-tdl,mean BLER,ls-kbest,ls-lmmse,,,,Q1 detector gain,True
+u2r4,double-tdl,mean BLER,robust-kbest,robust-lmmse,,,,Q1 detector gain,True
+u2r4,double-tdl,mean BLER,stats-kbest,stats-lmmse,,,,Q1 detector gain,True
+u2r4,double-tdl,mean BLER,genie-kbest,genie-lmmse,,,,Q1 detector gain,False
+u2r4,double-tdl,mean BLER,b1,stats-kbest,,,,Q1 anchors,True
+u2r4,double-tdl,mean BLER,nrx,stats-kbest,,,,Q1 anchors,True
+u2r4,double-tdl,mean BLER,md-cal,ls-lmmse,,,,Q2 main,True
+u2r4,double-tdl,mean BLER,md-pdp,md-pdp-init,,,,Q2 main,True
+u2r4,double-tdl,mean BLER,md-pdp,ls-lmmse,,,,Q2 main,True
+u2r4,double-tdl,mean BLER,md-pdp,stats-lmmse,,,,Q2 main,True
+u2r4,double-tdl,mean BLER,md-cnn,ls-lmmse,,,,Q2 main,True
+u2r4,double-tdl,mean BLER,md-cnn,md-cal,,,,Q2 main,True
+u2r4,double-tdl,mean BLER,md-cnn,md-pdp,,,,Q2 main,True
+u2r4,double-tdl,mean BLER,b1,md-pdp,,,,Q2 main,True
+u2r4,double-tdl,mean BLER,b1,md-cnn,,,,Q2 main,True
+u2r4,double-tdl,mean BLER,md-pdp-kbest,stats-kbest,,,,Q2 K-best transfer,True
+u2r4,double-tdl,mean BLER,md-cnn-kbest,stats-kbest,,,,Q2 K-best transfer,False
+u2r4,tdl-a,x10 (dB),robust-lmmse,ls-lmmse,0,0,1,Q1 lmmse CE ladder,True
+u2r4,tdl-a,x10 (dB),stats-lmmse,robust-lmmse,0,0,1,Q1 lmmse CE ladder,True
+u2r4,tdl-a,x10 (dB),genie-lmmse,stats-lmmse,0,0,1,Q1 lmmse CE ladder,True
+u2r4,tdl-a,x10 (dB),robust-kbest,ls-kbest,0,0,1,Q1 kbest CE ladder,True
+u2r4,tdl-a,x10 (dB),stats-kbest,robust-kbest,0,0,1,Q1 kbest CE ladder,True
+u2r4,tdl-a,x10 (dB),genie-kbest,stats-kbest,0,0,1,Q1 kbest CE ladder,True
+u2r4,tdl-a,x10 (dB),ls-kbest,ls-lmmse,0,0,1,Q1 detector gain,True
+u2r4,tdl-a,x10 (dB),robust-kbest,robust-lmmse,0,0,1,Q1 detector gain,True
+u2r4,tdl-a,x10 (dB),stats-kbest,stats-lmmse,0,0,1,Q1 detector gain,True
+u2r4,tdl-a,x10 (dB),genie-kbest,genie-lmmse,0,0,1,Q1 detector gain,True
+u2r4,tdl-a,x10 (dB),b1,stats-kbest,0,0,1,Q1 anchors,True
+u2r4,tdl-a,x10 (dB),nrx,stats-kbest,0,0,1,Q1 anchors,True
+u2r4,tdl-a,x10 (dB),md-cal,ls-lmmse,0,0,1,Q2 main,False
+u2r4,tdl-a,x10 (dB),md-pdp,md-pdp-init,0,0,1,Q2 main,True
+u2r4,tdl-a,x10 (dB),md-pdp,ls-lmmse,0,0,1,Q2 main,True
+u2r4,tdl-a,x10 (dB),md-pdp,stats-lmmse,0,0,1,Q2 main,False
+u2r4,tdl-a,x10 (dB),md-cnn,ls-lmmse,0,0,1,Q2 main,True
+u2r4,tdl-a,x10 (dB),md-cnn,md-cal,0,0,1,Q2 main,True
+u2r4,tdl-a,x10 (dB),md-cnn,md-pdp,0,0,1,Q2 main,True
+u2r4,tdl-a,x10 (dB),b1,md-pdp,0,0,1,Q2 main,True
+u2r4,tdl-a,x10 (dB),b1,md-cnn,0,0,1,Q2 main,True
+u2r4,tdl-a,x10 (dB),md-pdp-kbest,stats-kbest,0,0,1,Q2 K-best transfer,True
+u2r4,tdl-a,x10 (dB),md-cnn-kbest,stats-kbest,0,0,1,Q2 K-best transfer,True
+u2r4,tdl-c300,x10 (dB),robust-lmmse,ls-lmmse,0,0,1,Q1 lmmse CE ladder,True
+u2r4,tdl-c300,x10 (dB),stats-lmmse,robust-lmmse,0,0,1,Q1 lmmse CE ladder,True
+u2r4,tdl-c300,x10 (dB),genie-lmmse,stats-lmmse,0,0,1,Q1 lmmse CE ladder,True
+u2r4,tdl-c300,x10 (dB),robust-kbest,ls-kbest,0,0,1,Q1 kbest CE ladder,True
+u2r4,tdl-c300,x10 (dB),stats-kbest,robust-kbest,0,0,1,Q1 kbest CE ladder,True
+u2r4,tdl-c300,x10 (dB),genie-kbest,stats-kbest,0,0,1,Q1 kbest CE ladder,True
+u2r4,tdl-c300,x10 (dB),ls-kbest,ls-lmmse,0,0,1,Q1 detector gain,True
+u2r4,tdl-c300,x10 (dB),robust-kbest,robust-lmmse,0,0,1,Q1 detector gain,True
+u2r4,tdl-c300,x10 (dB),stats-kbest,stats-lmmse,0,0,1,Q1 detector gain,True
+u2r4,tdl-c300,x10 (dB),genie-kbest,genie-lmmse,0,0,1,Q1 detector gain,True
+u2r4,tdl-c300,x10 (dB),b1,stats-kbest,0,0,1,Q1 anchors,False
+u2r4,tdl-c300,x10 (dB),nrx,stats-kbest,0,0,1,Q1 anchors,True
+u2r4,tdl-c300,x10 (dB),md-cal,ls-lmmse,0,0,1,Q2 main,False
+u2r4,tdl-c300,x10 (dB),md-pdp,md-pdp-init,0,0,1,Q2 main,True
+u2r4,tdl-c300,x10 (dB),md-pdp,ls-lmmse,0,0,1,Q2 main,True
+u2r4,tdl-c300,x10 (dB),md-pdp,stats-lmmse,0,0,1,Q2 main,True
+u2r4,tdl-c300,x10 (dB),md-cnn,ls-lmmse,0,0,1,Q2 main,True
+u2r4,tdl-c300,x10 (dB),md-cnn,md-cal,0,0,1,Q2 main,True
+u2r4,tdl-c300,x10 (dB),md-cnn,md-pdp,0,0,1,Q2 main,True
+u2r4,tdl-c300,x10 (dB),b1,md-pdp,0,0,1,Q2 main,True
+u2r4,tdl-c300,x10 (dB),b1,md-cnn,0,0,1,Q2 main,True
+u2r4,tdl-c300,x10 (dB),md-pdp-kbest,stats-kbest,0,0,1,Q2 K-best transfer,True
+u2r4,tdl-c300,x10 (dB),md-cnn-kbest,stats-kbest,0,0,1,Q2 K-best transfer,False
+u2r4,double-tdl,mean BLER,robust-lmmse,ls-lmmse,0,0,1,Q1 lmmse CE ladder,True
+u2r4,double-tdl,mean BLER,stats-lmmse,robust-lmmse,0,0,1,Q1 lmmse CE ladder,True
+u2r4,double-tdl,mean BLER,genie-lmmse,stats-lmmse,0,0,1,Q1 lmmse CE ladder,True
+u2r4,double-tdl,mean BLER,robust-kbest,ls-kbest,0,0,1,Q1 kbest CE ladder,True
+u2r4,double-tdl,mean BLER,stats-kbest,robust-kbest,0,0,1,Q1 kbest CE ladder,True
+u2r4,double-tdl,mean BLER,genie-kbest,stats-kbest,0,0,1,Q1 kbest CE ladder,True
+u2r4,double-tdl,mean BLER,ls-kbest,ls-lmmse,0,0,1,Q1 detector gain,True
+u2r4,double-tdl,mean BLER,robust-kbest,robust-lmmse,0,0,1,Q1 detector gain,True
+u2r4,double-tdl,mean BLER,stats-kbest,stats-lmmse,0,0,1,Q1 detector gain,True
+u2r4,double-tdl,mean BLER,genie-kbest,genie-lmmse,0,0,1,Q1 detector gain,False
+u2r4,double-tdl,mean BLER,b1,stats-kbest,0,0,1,Q1 anchors,True
+u2r4,double-tdl,mean BLER,nrx,stats-kbest,0,0,1,Q1 anchors,True
+u2r4,double-tdl,mean BLER,md-cal,ls-lmmse,0,0,1,Q2 main,True
+u2r4,double-tdl,mean BLER,md-pdp,md-pdp-init,0,0,1,Q2 main,True
+u2r4,double-tdl,mean BLER,md-pdp,ls-lmmse,0,0,1,Q2 main,True
+u2r4,double-tdl,mean BLER,md-pdp,stats-lmmse,0,0,1,Q2 main,True
+u2r4,double-tdl,mean BLER,md-cnn,ls-lmmse,0,0,1,Q2 main,True
+u2r4,double-tdl,mean BLER,md-cnn,md-cal,0,0,1,Q2 main,True
+u2r4,double-tdl,mean BLER,md-cnn,md-pdp,0,0,1,Q2 main,False
+u2r4,double-tdl,mean BLER,b1,md-pdp,0,0,1,Q2 main,True
+u2r4,double-tdl,mean BLER,b1,md-cnn,0,0,1,Q2 main,True
+u2r4,double-tdl,mean BLER,md-pdp-kbest,stats-kbest,0,0,1,Q2 K-best transfer,True
+u2r4,double-tdl,mean BLER,md-cnn-kbest,stats-kbest,0,0,1,Q2 K-best transfer,False
+u2r4,tdl-a,x10 (dB),robust-lmmse,ls-lmmse,1,2,2,Q1 lmmse CE ladder,True
+u2r4,tdl-a,x10 (dB),stats-lmmse,robust-lmmse,1,2,2,Q1 lmmse CE ladder,True
+u2r4,tdl-a,x10 (dB),genie-lmmse,stats-lmmse,1,2,2,Q1 lmmse CE ladder,True
+u2r4,tdl-a,x10 (dB),robust-kbest,ls-kbest,1,2,2,Q1 kbest CE ladder,True
+u2r4,tdl-a,x10 (dB),stats-kbest,robust-kbest,1,2,2,Q1 kbest CE ladder,True
+u2r4,tdl-a,x10 (dB),genie-kbest,stats-kbest,1,2,2,Q1 kbest CE ladder,True
+u2r4,tdl-a,x10 (dB),ls-kbest,ls-lmmse,1,2,2,Q1 detector gain,True
+u2r4,tdl-a,x10 (dB),robust-kbest,robust-lmmse,1,2,2,Q1 detector gain,True
+u2r4,tdl-a,x10 (dB),stats-kbest,stats-lmmse,1,2,2,Q1 detector gain,True
+u2r4,tdl-a,x10 (dB),genie-kbest,genie-lmmse,1,2,2,Q1 detector gain,True
+u2r4,tdl-a,x10 (dB),b1,stats-kbest,1,2,2,Q1 anchors,True
+u2r4,tdl-a,x10 (dB),nrx,stats-kbest,1,2,2,Q1 anchors,True
+u2r4,tdl-a,x10 (dB),md-cal,ls-lmmse,1,2,2,Q2 main,False
+u2r4,tdl-a,x10 (dB),md-pdp,md-pdp-init,1,2,2,Q2 main,True
+u2r4,tdl-a,x10 (dB),md-pdp,ls-lmmse,1,2,2,Q2 main,True
+u2r4,tdl-a,x10 (dB),md-pdp,stats-lmmse,1,2,2,Q2 main,False
+u2r4,tdl-a,x10 (dB),md-cnn,ls-lmmse,1,2,2,Q2 main,True
+u2r4,tdl-a,x10 (dB),md-cnn,md-cal,1,2,2,Q2 main,True
+u2r4,tdl-a,x10 (dB),md-cnn,md-pdp,1,2,2,Q2 main,True
+u2r4,tdl-a,x10 (dB),b1,md-pdp,1,2,2,Q2 main,True
+u2r4,tdl-a,x10 (dB),b1,md-cnn,1,2,2,Q2 main,True
+u2r4,tdl-a,x10 (dB),md-pdp-kbest,stats-kbest,1,2,2,Q2 K-best transfer,True
+u2r4,tdl-a,x10 (dB),md-cnn-kbest,stats-kbest,1,2,2,Q2 K-best transfer,True
+u2r4,tdl-c300,x10 (dB),robust-lmmse,ls-lmmse,1,2,2,Q1 lmmse CE ladder,True
+u2r4,tdl-c300,x10 (dB),stats-lmmse,robust-lmmse,1,2,2,Q1 lmmse CE ladder,True
+u2r4,tdl-c300,x10 (dB),genie-lmmse,stats-lmmse,1,2,2,Q1 lmmse CE ladder,True
+u2r4,tdl-c300,x10 (dB),robust-kbest,ls-kbest,1,2,2,Q1 kbest CE ladder,True
+u2r4,tdl-c300,x10 (dB),stats-kbest,robust-kbest,1,2,2,Q1 kbest CE ladder,True
+u2r4,tdl-c300,x10 (dB),genie-kbest,stats-kbest,1,2,2,Q1 kbest CE ladder,True
+u2r4,tdl-c300,x10 (dB),ls-kbest,ls-lmmse,1,2,2,Q1 detector gain,True
+u2r4,tdl-c300,x10 (dB),robust-kbest,robust-lmmse,1,2,2,Q1 detector gain,True
+u2r4,tdl-c300,x10 (dB),stats-kbest,stats-lmmse,1,2,2,Q1 detector gain,True
+u2r4,tdl-c300,x10 (dB),genie-kbest,genie-lmmse,1,2,2,Q1 detector gain,True
+u2r4,tdl-c300,x10 (dB),b1,stats-kbest,1,2,2,Q1 anchors,False
+u2r4,tdl-c300,x10 (dB),nrx,stats-kbest,1,2,2,Q1 anchors,True
+u2r4,tdl-c300,x10 (dB),md-cal,ls-lmmse,1,2,2,Q2 main,False
+u2r4,tdl-c300,x10 (dB),md-pdp,md-pdp-init,1,2,2,Q2 main,True
+u2r4,tdl-c300,x10 (dB),md-pdp,ls-lmmse,1,2,2,Q2 main,True
+u2r4,tdl-c300,x10 (dB),md-pdp,stats-lmmse,1,2,2,Q2 main,True
+u2r4,tdl-c300,x10 (dB),md-cnn,ls-lmmse,1,2,2,Q2 main,True
+u2r4,tdl-c300,x10 (dB),md-cnn,md-cal,1,2,2,Q2 main,True
+u2r4,tdl-c300,x10 (dB),md-cnn,md-pdp,1,2,2,Q2 main,True
+u2r4,tdl-c300,x10 (dB),b1,md-pdp,1,2,2,Q2 main,True
+u2r4,tdl-c300,x10 (dB),b1,md-cnn,1,2,2,Q2 main,True
+u2r4,tdl-c300,x10 (dB),md-pdp-kbest,stats-kbest,1,2,2,Q2 K-best transfer,True
+u2r4,tdl-c300,x10 (dB),md-cnn-kbest,stats-kbest,1,2,2,Q2 K-best transfer,False
+u2r4,double-tdl,mean BLER,robust-lmmse,ls-lmmse,1,2,2,Q1 lmmse CE ladder,True
+u2r4,double-tdl,mean BLER,stats-lmmse,robust-lmmse,1,2,2,Q1 lmmse CE ladder,False
+u2r4,double-tdl,mean BLER,genie-lmmse,stats-lmmse,1,2,2,Q1 lmmse CE ladder,True
+u2r4,double-tdl,mean BLER,robust-kbest,ls-kbest,1,2,2,Q1 kbest CE ladder,True
+u2r4,double-tdl,mean BLER,stats-kbest,robust-kbest,1,2,2,Q1 kbest CE ladder,False
+u2r4,double-tdl,mean BLER,genie-kbest,stats-kbest,1,2,2,Q1 kbest CE ladder,True
+u2r4,double-tdl,mean BLER,ls-kbest,ls-lmmse,1,2,2,Q1 detector gain,True
+u2r4,double-tdl,mean BLER,robust-kbest,robust-lmmse,1,2,2,Q1 detector gain,True
+u2r4,double-tdl,mean BLER,stats-kbest,stats-lmmse,1,2,2,Q1 detector gain,True
+u2r4,double-tdl,mean BLER,genie-kbest,genie-lmmse,1,2,2,Q1 detector gain,False
+u2r4,double-tdl,mean BLER,b1,stats-kbest,1,2,2,Q1 anchors,True
+u2r4,double-tdl,mean BLER,nrx,stats-kbest,1,2,2,Q1 anchors,True
+u2r4,double-tdl,mean BLER,md-cal,ls-lmmse,1,2,2,Q2 main,True
+u2r4,double-tdl,mean BLER,md-pdp,md-pdp-init,1,2,2,Q2 main,True
+u2r4,double-tdl,mean BLER,md-pdp,ls-lmmse,1,2,2,Q2 main,True
+u2r4,double-tdl,mean BLER,md-pdp,stats-lmmse,1,2,2,Q2 main,True
+u2r4,double-tdl,mean BLER,md-cnn,ls-lmmse,1,2,2,Q2 main,False
+u2r4,double-tdl,mean BLER,md-cnn,md-cal,1,2,2,Q2 main,True
+u2r4,double-tdl,mean BLER,md-cnn,md-pdp,1,2,2,Q2 main,True
+u2r4,double-tdl,mean BLER,b1,md-pdp,1,2,2,Q2 main,True
+u2r4,double-tdl,mean BLER,b1,md-cnn,1,2,2,Q2 main,True
+u2r4,double-tdl,mean BLER,md-pdp-kbest,stats-kbest,1,2,2,Q2 K-best transfer,True
+u2r4,double-tdl,mean BLER,md-cnn-kbest,stats-kbest,1,2,2,Q2 K-best transfer,False
+u2r4,tdl-c300,x10 (dB),stats-lmmse,robust-lmmse,,,,Q3 relative degradation,True
+u2r4,double-tdl,mean BLER,stats-lmmse,robust-lmmse,,,,Q3 relative degradation,True
+u2r4,tdl-c300,x10 (dB),md-pdp,robust-lmmse,,,,Q3 relative degradation,True
+u2r4,double-tdl,mean BLER,md-pdp,robust-lmmse,,,,Q3 relative degradation,False
+u2r4,tdl-c300,x10 (dB),md-cnn,robust-lmmse,,,,Q3 relative degradation,False
+u2r4,double-tdl,mean BLER,md-cnn,robust-lmmse,,,,Q3 relative degradation,True
+u2r4,tdl-c300,x10 (dB),b1,robust-lmmse,,,,Q3 relative degradation,True
+u2r4,double-tdl,mean BLER,b1,robust-lmmse,,,,Q3 relative degradation,True
+u2r4,tdl-c300,x10 (dB),nrx,robust-lmmse,,,,Q3 relative degradation,True
+u2r4,double-tdl,mean BLER,nrx,robust-lmmse,,,,Q3 relative degradation,True
+u2r4,tdl-c300,x10 (dB),stats-lmmse,robust-lmmse,0,0,1,Q3 relative degradation,True
+u2r4,double-tdl,mean BLER,stats-lmmse,robust-lmmse,0,0,1,Q3 relative degradation,True
+u2r4,tdl-c300,x10 (dB),md-pdp,robust-lmmse,0,0,1,Q3 relative degradation,True
+u2r4,double-tdl,mean BLER,md-pdp,robust-lmmse,0,0,1,Q3 relative degradation,True
+u2r4,tdl-c300,x10 (dB),md-cnn,robust-lmmse,0,0,1,Q3 relative degradation,True
+u2r4,double-tdl,mean BLER,md-cnn,robust-lmmse,0,0,1,Q3 relative degradation,True
+u2r4,tdl-c300,x10 (dB),b1,robust-lmmse,0,0,1,Q3 relative degradation,True
+u2r4,double-tdl,mean BLER,b1,robust-lmmse,0,0,1,Q3 relative degradation,True
+u2r4,tdl-c300,x10 (dB),nrx,robust-lmmse,0,0,1,Q3 relative degradation,True
+u2r4,double-tdl,mean BLER,nrx,robust-lmmse,0,0,1,Q3 relative degradation,True
+u2r4,tdl-c300,x10 (dB),stats-lmmse,robust-lmmse,1,2,2,Q3 relative degradation,True
+u2r4,double-tdl,mean BLER,stats-lmmse,robust-lmmse,1,2,2,Q3 relative degradation,False
+u2r4,tdl-c300,x10 (dB),md-pdp,robust-lmmse,1,2,2,Q3 relative degradation,True
+u2r4,double-tdl,mean BLER,md-pdp,robust-lmmse,1,2,2,Q3 relative degradation,True
+u2r4,tdl-c300,x10 (dB),md-cnn,robust-lmmse,1,2,2,Q3 relative degradation,False
+u2r4,double-tdl,mean BLER,md-cnn,robust-lmmse,1,2,2,Q3 relative degradation,False
+u2r4,tdl-c300,x10 (dB),b1,robust-lmmse,1,2,2,Q3 relative degradation,True
+u2r4,double-tdl,mean BLER,b1,robust-lmmse,1,2,2,Q3 relative degradation,True
+u2r4,tdl-c300,x10 (dB),nrx,robust-lmmse,1,2,2,Q3 relative degradation,True
+u2r4,double-tdl,mean BLER,nrx,robust-lmmse,1,2,2,Q3 relative degradation,True
