@@ -9,6 +9,7 @@ from sionna.phy.ofdm import KBestDetector, LinearDetector
 
 from ..channel_stats import ROBUST_DELAY_BINS, ROBUST_MAX_DELAY_S
 from ..config.schema import require_md_layout
+from ..receivers.detection import resolve_k
 from ..sionna_adapter import demap_layers
 
 
@@ -170,13 +171,14 @@ class PilotCnn(nn.Module):
 
 
 class MdReceiver(nn.Module):
-    def __init__(self, components, config, *, det="lmmse"):
+    def __init__(self, components, config, *, det="lmmse", k=None):
         super().__init__()
         adapter = components.adapter
         require_md_layout(adapter.layout_version, adapter.num_tx, adapter.num_rx_ant)
         self.config = config.validate()
         self.det = det
         self.users = adapter.num_tx
+        self.qm = adapter.qm
         # Keep the link's frozen LS estimator and layer demapper out of the weight tree.
         object.__setattr__(self, "components", components)
         tx = adapter.transmitter
@@ -185,11 +187,11 @@ class MdReceiver(nn.Module):
         self.cnn = PilotCnn(adapter).to(tx.device) if config.variant == "cnn" else None
         detector_args = dict(output="bit", resource_grid=adapter.resource_grid,
                              stream_management=components.stream_management, constellation_type="qam",
-                             num_bits_per_symbol=2, precision=tx.precision, device=tx.device)
+                             num_bits_per_symbol=self.qm, precision=tx.precision, device=tx.device)
         if det == "lmmse":
             self.detector = LinearDetector("lmmse", demapping_method="maxlog", **detector_args)
         elif det == "kbest":
-            self.detector = KBestDetector(num_streams=self.users, k=4**self.users, **detector_args)
+            self.detector = KBestDetector(num_streams=self.users, k=resolve_k(self.qm, self.users, k), **detector_args)
         else:
             raise ValueError(f"Unknown MD detector: {det}")
         if config.variant == "pdp-init" or det == "kbest":
@@ -228,7 +230,7 @@ class MdReceiver(nn.Module):
         safe_h = torch.where(erased, self.erasure_basis * noise_amplitude * 1e-3, h)
         raw = self.detector(observation.y, safe_h, err, no)
         mask = self.data_re_values(erased[:, 0, 0, :, 0])
-        llr = raw.reshape(len(h), self.users, 1, -1, 2).masked_fill(mask[:, :, None, :, None], 0.)
+        llr = raw.reshape(len(h), self.users, 1, -1, self.qm).masked_fill(mask[:, :, None, :, None], 0.)
         if self.det == "lmmse" and self.config.variant != "pdp-init":
             scale = self.data_re_values(self.calibration.llr_scale().expand(self.users, -1, -1))
             llr = llr * scale[:, None, :, None]

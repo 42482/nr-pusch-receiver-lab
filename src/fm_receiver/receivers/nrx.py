@@ -22,7 +22,10 @@ class NrxReplayReceiver:
         if version == 2:
             expected = adapter.metadata()
             expected["ue_table"] = json.loads(json.dumps(expected["ue_table"]))
-            if layout is None or any(layout.get(key) != expected[key] for key in MU_LAYOUT_FIELDS):
+            keys = MU_LAYOUT_FIELDS
+            if "codec" in expected:
+                keys += ("mcs_table", "mcs_index", "num_bits_per_symbol", "tb_size", "num_coded_bits", "codec", "ldpc")
+            if layout is None or any(layout.get(key) != expected[key] for key in keys):
                 raise ValueError("NRX prediction layout or ordered UE table differs")
             self.no = np.asarray(no)
             if self.no.shape != self.ids.shape:

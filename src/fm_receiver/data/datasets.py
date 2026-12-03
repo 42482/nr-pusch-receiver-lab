@@ -131,7 +131,7 @@ def _write_dataset(output, model, identity, entries, batches, provenance, metada
         if (manifest.get("schema_version") != schema or manifest["identity"] != identity
                 or manifest["layout_id"] != adapter.layout_id):
             raise ValueError("Dataset restart identity differs")
-        shards.validate_manifest_layout(manifest)
+        shards.validate_manifest_layout(manifest, output)
         shards.verify_file(output, manifest["layout_file"], manifest["layout_sha256"])
         existing = manifest["shards"]
         if (len(existing) > len(entries) or any(
@@ -159,7 +159,7 @@ def _write_dataset(output, model, identity, entries, batches, provenance, metada
                     "layout_sha256": shards.sha256(layout_path), "system_config": identity["system_config"],
                     "frames": identity["frames"], "shards": [], **metadata, **layout_identity}
         if multi_user:
-            shards.validate_manifest_layout(manifest)
+            shards.validate_manifest_layout(manifest, output)
     known = len(manifest["shards"])
     manifest.update(status="running", provenance=provenance)
     shards.write_json(path, manifest)

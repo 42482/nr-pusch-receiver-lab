@@ -7,7 +7,7 @@ from torch.nn import functional as F
 from ..config.schema import require_legacy_layout
 from ..data.schema import ObservationBatch, ReceiverResult
 from ..sionna_adapter import soft_detect
-from .baseline import require_finite
+from .baseline import require_finite, validate_output
 
 
 class NeuralReceiverNetwork(nn.Module):
@@ -94,7 +94,8 @@ class NeuralReceiverNetwork(nn.Module):
         return loss, bit_loss, mapper_errors, output
 
     def forward(self, observation: ObservationBatch) -> ReceiverResult:
-        if observation.layout_id != self.components.adapter.layout_id:
+        adapter = self.components.adapter
+        if observation.layout_id != adapter.layout_id:
             raise ValueError("Neural receiver layout mismatch")
         require_finite("Y", observation.y)
         require_finite("noise", observation.no)
@@ -109,6 +110,8 @@ class NeuralReceiverNetwork(nn.Module):
         if self.inner is not None:
             decoded, _ = self.inner_output(self.codec.to_code_llr(llr))
         bits, crc = self._decode(llr, decoded)
+        if adapter.layout_version == 2:
+            validate_output(bits, crc, llr, len(observation.y), adapter.num_tx, adapter.encoder.k, adapter.encoder.n)
         return ReceiverResult(bits, crc, llr, h, err)
 
 

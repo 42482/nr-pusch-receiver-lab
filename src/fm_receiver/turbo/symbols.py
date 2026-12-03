@@ -9,6 +9,8 @@ def data_grid_indices(adapter):
     """Flat data positions in the adapter's per-UE, symbol-major order."""
     if adapter.layout_version != 2:
         raise ValueError("Soft iteration requires the layout-v2 PUSCH grid")
+    if adapter.pusch_config.tb.mcs_index != 9:
+        raise ValueError("C1 soft iteration requires MCS 9")
     coordinates = adapter.data_re_indices
     return coordinates[..., 0] * adapter.resource_grid.fft_size + coordinates[..., 1]
 

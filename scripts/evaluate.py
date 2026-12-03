@@ -27,6 +27,10 @@ def main():
     parser.add_argument("--column", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--per-frame", action="store_true", help="Save paired error counts for each frame")
+    parser.add_argument("--profile-detectors", action="store_true",
+                        help="Measure warmed detector latency, CUDA memory and K-best list coverage")
+    parser.add_argument("--mapper-metrics", action="store_true",
+                        help="Save pre-BP BER and BCE per UE and bit lane on a v2 link")
     args = parser.parse_args()
     columns = {}
     for column in args.column:
@@ -50,7 +54,8 @@ def main():
                  stop=args.stop, min_frames=args.min_frames, target_block_errors=args.target_block_errors,
                  digest=args.digest, artifact_root=args.artifact_root.resolve() if args.artifact_root else None,
                  per_frame=args.per_frame, frames_per_point=args.frames_per_point,
-                 dataset_references=args.dataset_reference)
+                 dataset_references=args.dataset_reference, profile_detectors=args.profile_detectors,
+                 mapper_metrics=args.mapper_metrics)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
 

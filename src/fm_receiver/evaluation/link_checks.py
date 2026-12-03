@@ -191,12 +191,19 @@ def evaluate(config, device, run, scenario="all"):
             run.log(f"Passthrough: {counts.total_blocks} TB, zero errors and all CRCs passed")
         else:
             run.log(f"Passthrough: {counts.block_errors}/{counts.total_blocks} TB errors in the rank-deficient link")
+    system = config.system
+    modulation = "QPSK" if model.components.adapter.qm == 2 else f"{2 ** model.components.adapter.qm}QAM"
+    plot_title = (f"B0: {system.n_size_bwp} PRB / {modulation} / "
+                  f"MCS table {system.mcs_table}, index {system.mcs_index}")
     if multi_user and scenario in ("all", "awgn"):
         channel = config.link_check.channel
         channels = (*LEGACY_CHANNELS, "double-tdl") if scenario == "all" else (channel,)
         if channel not in channels:
             channels += (channel,)
         _mu_sweeps(config, device, run, channels, ue_table, rows)
+        if system.mcs_index != 9:
+            points = [row for row in rows if row["scenario"] == channel and row["ue"] is None]
+            plot_awgn(points, run.path / "ber_bler.png", plot_title)
     elif scenario in ("all", "awgn"):
         for index, snr in enumerate(config.link_check.snr_db):
             seed = config.runtime.seed + 1000 + index
@@ -232,9 +239,7 @@ def evaluate(config, device, run, scenario="all"):
         checks["awgn_trend"] = (len(points) >= 2 and points[0]["bit_errors"] > 0
                                  and points[-1]["ber"] < points[0]["ber"]
                                  and points[-1]["bler"] < points[0]["bler"])
-        system = config.system
-        plot_awgn(rows, run.path / "ber_bler.png",
-                  f"B0: {system.n_size_bwp} PRB / QPSK / MCS table {system.mcs_table}, index {system.mcs_index}")
+        plot_awgn(rows, run.path / "ber_bler.png", plot_title)
         if not checks["awgn_trend"]:
             raise AssertionError("AWGN sweep does not demonstrate an error-rate decrease")
     checks["seed_reproducibility"] = check_reproducibility(config, device)

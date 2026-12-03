@@ -10,6 +10,8 @@ from shutil import copyfile
 import sys
 
 from fm_receiver.data import shards
+from fm_receiver.builders import build_pusch
+from fm_receiver.config import load_link_config
 from fm_receiver.decoders.tb import bp20_contract
 from fm_receiver.paths import output_path
 from fm_receiver.training.checkpoint import checkpoint_model_config, read_checkpoint
@@ -17,13 +19,14 @@ from fm_receiver.training.checkpoint import checkpoint_model_config, read_checkp
 
 FINAL_STEP = 40000
 BCE_TOLERANCE = 1e-4
+ROOT = Path(__file__).resolve().parents[1]
 
 
-def check_md_training(run, topology, variant, seed, *, smoke=False, report_bce_failure=False):
+def check_md_training(run, topology, variant, seed, *, smoke=False, report_bce_failure=False, mcs=9):
     run = Path(run)
     final_step = 1 if smoke else FINAL_STEP
     formal = not smoke
-    label = f"md_{variant}_{topology}"
+    label = f"md_{variant}_{'' if mcs == 9 else f'mcs{mcs}_'}{topology}"
     manifest = shards.read_json(run / "manifest.json")
     if (manifest.get("status") != "completed" or type(manifest.get("step")) is not int
             or manifest["step"] != final_step or manifest.get("formal_training") is not formal
@@ -41,6 +44,17 @@ def check_md_training(run, topology, variant, seed, *, smoke=False, report_bce_f
     checkpoint, actual = read_checkpoint(run / "last.pt", "cpu", manifest["layout_id"],
                                          bp_contract=bp20_contract(), model_kind="md", sha256=digest)
     signature = checkpoint["signature"]
+    if mcs != 9:
+        link, _ = load_link_config(ROOT / f"configs/system/pusch_4prb_mcs{mcs}_{topology}.toml")
+        layout = build_pusch(link, "cpu").adapter.layout_id
+        checkpoint_config = json.loads(json.dumps(signature["config"]))
+        expected_config = json.loads(json.dumps(link.to_dict()))
+        if manifest["layout_id"] != layout or checkpoint_config != manifest["config"] or any(
+                checkpoint_config[section] != expected_config[section]
+                for section in ("system", "dmrs")):
+            raise ValueError("MD checkpoint MCS or layout differs")
+        if "kbest_validation" in manifest:
+            raise ValueError("MD K-best migration validation is disabled for this MCS")
     if (type(checkpoint.get("step")) is not int or checkpoint["step"] != final_step
             or signature.get("label") != label or signature.get("stage") != "md"
             or type(signature.get("seed")) is not int or signature["seed"] != seed
@@ -74,7 +88,9 @@ def check_md_training(run, topology, variant, seed, *, smoke=False, report_bce_f
         if not report_bce_failure:
             raise ValueError(reason)
         result["bce_check_failure"] = reason
-    if variant in ("pdp", "cnn"):
+    if mcs != 9:
+        result.update(mcs_index=mcs, layout_id=manifest["layout_id"])
+    if mcs == 9 and variant in ("pdp", "cnn"):
         migration = manifest["kbest_validation"]
         if migration.get("det") != "kbest" or migration.get("llr_scale") != 1:
             raise ValueError("MD K-best validation contract differs")
@@ -96,6 +112,7 @@ def main():
     parser.add_argument("--topology", choices=("u1r4", "u2r4"), required=True)
     parser.add_argument("--variant", choices=("cal", "pdp", "cnn"), required=True)
     parser.add_argument("--seed", type=int, choices=(42, 43), required=True)
+    parser.add_argument("--mcs", type=int, choices=(9, 16, 22), default=9)
     parser.add_argument("--output", type=Path, help="Write a verification manifest to this directory")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--report-bce-failure", action="store_true",
@@ -104,7 +121,7 @@ def main():
     output = output_path(args.output, args.md) if args.output is not None else None
     try:
         result = check_md_training(args.md, args.topology, args.variant, args.seed, smoke=args.smoke,
-                                   report_bce_failure=args.report_bce_failure)
+                                   report_bce_failure=args.report_bce_failure, mcs=args.mcs)
     except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
         result = {"status": "failed", "reason": str(exc)}
     try:

@@ -24,6 +24,7 @@ STAGES = {
 }
 
 CHECKPOINT_NETWORKS = ("outer", "inner", "md")
+MD_FIXTURE_SNR_DB = {9: 20., 16: 16., 22: 22.}
 
 
 def check_training_layout(experiment, stage):
@@ -48,6 +49,7 @@ class TrainOptions(StageConfig):
     weight_decay: float
     gradient_clip: float
     stage_overrides: dict
+    mcs_index: int = 9
 
     @classmethod
     def from_experiment(cls, experiment: Experiment, stage: str, seed: int, *,
@@ -69,7 +71,7 @@ class TrainOptions(StageConfig):
         return cls(**{item.name: getattr(config, item.name) for item in fields(StageConfig)},
                    stage=stage, seed=seed, overfit=overfit, overfit_config=training.overfit,
                    weight_decay=training.weight_decay, gradient_clip=training.gradient_clip,
-                   stage_overrides=overrides).validate()
+                   stage_overrides=overrides, mcs_index=experiment.link.system.mcs_index).validate()
 
     def validate(self):
         super().validate()
@@ -81,6 +83,7 @@ class TrainOptions(StageConfig):
             if self.init or self.chest_loss_weight or (self.weight_decay, self.gradient_clip) != (0., 1.):
                 raise ValueError("MD requires built-in initialization, Mapper BCE, weight_decay=0 and gradient_clip=1")
             fixture = self.overfit_config
-            if self.overfit and (fixture.channel, fixture.snr_db, fixture.mapper_ber_max) != ("awgn", 20., 0.):
-                raise ValueError("MD fixture requires zero Mapper BER on AWGN-MU at 20 dB")
+            snr = MD_FIXTURE_SNR_DB[self.mcs_index]
+            if self.overfit and (fixture.channel, fixture.snr_db, fixture.mapper_ber_max) != ("awgn", snr, 0.):
+                raise ValueError(f"MD fixture requires zero Mapper BER on AWGN-MU at {snr:g} dB")
         return self

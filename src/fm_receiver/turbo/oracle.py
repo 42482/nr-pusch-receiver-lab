@@ -11,6 +11,8 @@ from .receiver import SoftLMMSEReceiver
 
 def rebuild_oracle_grid(adapter, tb_bits):
     """Reconstruct the privileged grid from label TBs at the caller."""
+    if adapter.pusch_config.tb.mcs_index != 9:
+        raise ValueError("C1 oracle-data requires MCS 9")
     tx_grid, _ = adapter.transmit(tb_bits.float())
     return tx_grid
 

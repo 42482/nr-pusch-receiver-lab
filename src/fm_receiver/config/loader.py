@@ -19,6 +19,7 @@ TDL_LINK_CHECK = Path("configs/link_checks/b0_tdl.toml")
 ROUND1_SYSTEM = Path("configs/system/pusch_4prb_mcs9.toml")
 SYSTEM_SECTIONS = dict(system=SystemConfig, dmrs=DMRSConfig, baseline=BaselineConfig, tdl=TDLConfig)
 LINK_SECTIONS = dict(link_check=LinkCheckConfig, samples=SamplesConfig, runtime=RuntimeConfig)
+V2_LINK_CHECK_SNR_DB = {16: (3., 5., 7., 9., 11., 13., 15.), 22: (9., 11., 13., 15., 17., 19., 21.)}
 
 
 def _table(values, known, name):
@@ -77,6 +78,8 @@ def _system(raw):
                                         for name, cls in SYSTEM_SECTIONS.items()})
     if link.system.layout_version == 1 and ("n_rntis" in raw.get("system", {}) or "ports" in raw.get("dmrs", {})):
         raise ValueError("system.n_rntis and dmrs.ports require layout_version=2")
+    if link.system.layout_version == 2 and link.system.mcs_index in V2_LINK_CHECK_SNR_DB:
+        link = replace(link, link_check=replace(link.link_check, snr_db=V2_LINK_CHECK_SNR_DB[link.system.mcs_index]))
     return link
 
 
@@ -106,8 +109,10 @@ def load_link_config(path: str | Path) -> tuple[LinkConfig, tuple[Path, ...]]:
         return _validate_link(_system(raw)), (path,)
     _table(raw, LINK_SECTIONS.keys() | {"system"}, "link check file")
     config, source = _included_system(path, raw)
-    config = replace(config, **{name: _section(cls, raw.get(name, {}))
-                                for name, cls in LINK_SECTIONS.items()})
+    sections = {name: _section(cls, raw.get(name, {})) for name, cls in LINK_SECTIONS.items()}
+    if "snr_db" not in raw.get("link_check", {}):
+        sections["link_check"] = replace(sections["link_check"], snr_db=config.link_check.snr_db)
+    config = replace(config, **sections)
     return _validate_link(config), (path, source)
 
 

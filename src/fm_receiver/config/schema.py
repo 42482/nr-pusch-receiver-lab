@@ -3,6 +3,8 @@
 from dataclasses import asdict, dataclass, field, replace
 import math
 
+from .pusch import V2_MCS
+
 
 LEGACY_CHANNELS = ("awgn", "tdl-a")
 CHANNELS = (*LEGACY_CHANNELS, "double-tdl", "tdl-c300")
@@ -206,8 +208,9 @@ class LinkConfig:
                 or any(type(port) is not int or port not in (0, 2) for port in d.ports)
                 or len(set(d.ports)) != s.num_tx):
             raise ValueError("dmrs.ports must contain one distinct port from {0, 2} per UE")
-        if (s.n_size_bwp, s.subcarrier_spacing_khz, s.mcs_table, s.mcs_index, s.n_cell_id) != (4, 15, 1, 9, 1):
-            raise ValueError("layout_version=2 requires 4 PRB, 15 kHz, MCS table 1 index 9, and n_cell_id=1")
+        if ((s.n_size_bwp, s.subcarrier_spacing_khz, s.mcs_table, s.n_cell_id) != (4, 15, 1, 1)
+                or type(s.mcs_table) is not int or type(s.mcs_index) is not int or s.mcs_index not in V2_MCS):
+            raise ValueError("layout_version=2 requires 4 PRB, 15 kHz, MCS table 1 index 9, 16 or 22, and n_cell_id=1")
         if replace(d, ports=()) != DMRSConfig():
             raise ValueError("layout_version=2 requires the frozen DMRS settings, including n_scid=0")
         if self.baseline != BaselineConfig():

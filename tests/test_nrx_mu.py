@@ -80,11 +80,12 @@ class NrxMuTests(unittest.TestCase):
         self.lock = read_json(ROOT / "environments/nrx/upstream.json")
         self.upstream = ROOT / ".cache/nrx/upstream" / self.lock["commit"]
 
-    def experiment(self, users):
+    def experiment(self, users, mcs=9):
         from fm_receiver.config import load_experiment
         from fm_receiver.nrx.experiment import resolve_native_experiment
 
-        config = load_experiment(ROOT / f"configs/experiments/nrx_mu_u{users}r4.toml")[0]
+        tag = f"mcs{mcs}_" if mcs != 9 else ""
+        config = load_experiment(ROOT / f"configs/experiments/nrx_mu_{tag}u{users}r4.toml")[0]
         descriptor = resolve_native_experiment(config, ROOT, {"upstream": self.upstream, "upstream_lock": self.lock})
         return config, descriptor
 
@@ -261,6 +262,51 @@ class NrxMuTests(unittest.TestCase):
                     parsed = shards.predictions(predictions / saved["predictions"], observation["frame_ids"],
                                                 meta["layout"], meta["layout_id"])
                     self.assertEqual(parsed["llr"].shape, (7, 2, 1248))
+
+    def test_tf_high_order_training_checkpoint_and_tail_prediction(self):
+        from fm_receiver.data import shards
+        from fm_receiver.data.datasets import export_training
+        from fm_receiver.evaluation.paired import evaluate
+
+        self.require_tf()
+        directory = self.directory
+        config, descriptor = self.experiment(2, 22)
+        train_data, validation = directory / "train", directory / "validation"
+        export_training(config, "nrx", 42, "train", train_data, "cpu", ROOT, frames=16)
+        manifest = export_training(config, "nrx", 42, "validation", validation, "cpu", ROOT, frames=7)
+        experiment, output = directory / "experiment.json", directory / "training"
+        shards.write_json(experiment, descriptor)
+        common = ("--experiment", experiment, "--device", "cpu", "--seed", 42)
+        train = ("train", *common, "--dataset", train_data, "--validation", validation, "--output", output)
+        self.run_native("scripts/nrx_worker.py", *train, "--steps", 1)
+        self.run_native("scripts/nrx_worker.py", *train, "--steps", 2, "--resume")
+        state = shards.read_json(output / "manifest.json")
+        self.assertEqual(state["identity"]["pusch"], descriptor["pusch"])
+        self.assertEqual(state["identity"]["layout_id"], manifest["layout_id"])
+        predictions = directory / "predictions"
+        flags = ("--checkpoint-dir", output, "--checkpoint", "last")
+        self.run_native("scripts/nrx_worker.py", "predict", *common, "--dataset", validation,
+                        *flags, "--output", predictions)
+        saved = shards.read_json(predictions / "manifest.json")
+        self.assertEqual(saved["pusch"], descriptor["pusch"])
+        self.assertEqual(saved["training_step"], 2)
+        rows = evaluate(validation, [f"nrx=nrx:predictions={predictions}"], directory / "eval", ROOT,
+                        device="cpu", per_frame=True)
+        self.assertEqual([row["total_blocks"] for row in rows], [14, 7, 7])
+
+        other, other_descriptor = self.experiment(2, 16)
+        wrong_validation = directory / "wrong-validation"
+        export_training(other, "nrx", 42, "validation", wrong_validation, "cpu", ROOT, frames=7)
+        wrong_experiment = directory / "wrong-experiment.json"
+        shards.write_json(wrong_experiment, other_descriptor)
+        result = self.native_process("scripts/nrx_worker.py", "predict", "--experiment", wrong_experiment,
+                                     "--device", "cpu", "--dataset", wrong_validation, *flags,
+                                     "--output", directory / "wrong-predictions")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Inference experiment differs from training", result.stdout)
+        with self.assertRaisesRegex(ValueError, "NRX prediction layout"):
+            evaluate(wrong_validation, [f"nrx=nrx:predictions={predictions}"], directory / "wrong-eval",
+                     ROOT, device="cpu")
 
 
 if __name__ == "__main__":

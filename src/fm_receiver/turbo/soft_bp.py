@@ -23,6 +23,8 @@ class SoftBPDecoder(torch.nn.Module):
     def __init__(self, adapter):
         super().__init__()
         require_sionna_version()
+        if adapter.pusch_config.tb.mcs_index != 9:
+            raise ValueError("C1 soft BP requires MCS 9")
         encoder = adapter.encoder
         ldpc = encoder.ldpc_encoder
         if (adapter.layout_version != 2 or (encoder.k, encoder.tb_size, encoder.n) != (848, 848, 1248)

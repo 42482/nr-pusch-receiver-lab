@@ -12,6 +12,7 @@ from .config import LinkConfig
 from .channel_stats import load_channel_stats, robust_covariances
 from .decoders.tb import build_tb_decoder
 from .receivers.baseline import BaselineReceiver, GenieReceiver
+from .receivers.detection import DetectorMicrobatch, DetectorReChunks, ExhaustiveOfdmDetector, resolve_k
 from .sionna_adapter import PuschAdapter, require_sionna_version
 
 
@@ -114,7 +115,7 @@ def _build_pusch_v2(config, device):
                                  precision=r.precision, device=device)
     streams = StreamManagement(np.ones((1, s.num_tx), dtype=bool), 1)
     detector = LinearDetector(r.equalizer, "bit", r.demapping, tx.resource_grid, streams,
-                              "qam", 2, precision=r.precision, device=device)
+                              "qam", adapter.qm, precision=r.precision, device=device)
     decoder = build_tb_decoder(adapter.encoder, r, device)
     rx = PUSCHReceiver(tx, channel_estimator=est, stream_management=streams,
                        mimo_detector=detector, tb_decoder=decoder,
@@ -122,28 +123,37 @@ def _build_pusch_v2(config, device):
     default = PUSCHReceiver(tx, return_tb_crc_status=True, precision=r.precision, device=device)
     rx_grid_shape = (1, s.num_rx_ant, s.num_ofdm_symbols, tx.resource_grid.fft_size)
     return PuschComponents(adapter, BaselineReceiver(rx, est, decoder, adapter.layout_id,
-                                                     rx_grid_shape=rx_grid_shape), default, streams)
+                                                     rx_grid_shape=rx_grid_shape,
+                                                     bit_shape=(s.num_tx, adapter.encoder.k, adapter.encoder.n)),
+                           default, streams)
 
 
-def build_kbest_receiver(components: PuschComponents, *, channel_estimator=None) -> BaselineReceiver:
-    """K-best with a full QPSK list and the shared LS/BP20 chain."""
-    users = components.adapter.num_tx
-    if components.adapter.num_rx_ant < users:
+def build_kbest_receiver(components: PuschComponents, *, channel_estimator=None, k=None,
+                         microbatch=None, re_chunk=None) -> BaselineReceiver:
+    adapter = components.adapter
+    users = adapter.num_tx
+    if adapter.num_rx_ant < users:
         raise ValueError("K-best requires at least as many receive antennas as UEs")
     return _build_reference_receiver(components, KBestDetector, num_streams=users,
-                                     k=4**users, constellation_type="qam", channel_estimator=channel_estimator)
+                                     k=resolve_k(adapter.qm, users, k), constellation_type="qam",
+                                     channel_estimator=channel_estimator, microbatch=microbatch, re_chunk=re_chunk)
 
 
-def build_ep_receiver(components: PuschComponents) -> BaselineReceiver:
+def build_ep_receiver(components: PuschComponents, *, l=10, beta=0.9, microbatch=None,  # noqa: E741
+                      re_chunk=None) -> BaselineReceiver:
     """Expectation propagation with the shared LS/BP20 chain."""
-    return _build_reference_receiver(components, EPDetector, l=10, beta=0.9)
+    if type(l) is not int or l < 1 or type(beta) not in (float, int) or not 0 <= beta <= 1:
+        raise ValueError("EP requires a positive l and beta in [0, 1]")
+    return _build_reference_receiver(components, EPDetector, l=l, beta=beta,
+                                     microbatch=microbatch, re_chunk=re_chunk)
 
 
-def build_classical_receiver(components, ce, det, *, stats=None, stats_sha256=None):
+def build_classical_receiver(components, ce, det, *, stats=None, stats_sha256=None, k=None,
+                             microbatch=None, re_chunk=None, candidate_chunk=None):
     adapter, baseline = components.adapter, components.receiver
     if adapter.layout_version != 2:
         raise ValueError("Receiver classical requires layout_version=2")
-    if ce == "ls" and det == "lmmse":
+    if ce == "ls" and det == "lmmse" and microbatch is None and re_chunk is None:
         return baseline
     estimator = None
     if ce == "genie":
@@ -160,14 +170,21 @@ def build_classical_receiver(components, ce, det, *, stats=None, stats_sha256=No
     elif ce != "ls":
         raise ValueError(f"Unknown classical channel estimator: {ce}")
     if det == "kbest":
-        return build_kbest_receiver(components, channel_estimator=estimator)
+        return build_kbest_receiver(components, channel_estimator=estimator, k=k,
+                                    microbatch=microbatch, re_chunk=re_chunk)
     if det == "lmmse":
         return _build_reference_receiver(components, LinearDetector, equalizer="lmmse", demapping_method="maxlog",
-                                         constellation_type="qam", channel_estimator=estimator)
+                                         constellation_type="qam", channel_estimator=estimator,
+                                         microbatch=microbatch, re_chunk=re_chunk)
+    if det == "exhaustive-maxlog":
+        return _build_reference_receiver(components, ExhaustiveOfdmDetector, channel_estimator=estimator,
+                                         microbatch=microbatch, re_chunk=16 if re_chunk is None else re_chunk,
+                                         candidate_chunk=128 if candidate_chunk is None else candidate_chunk)
     raise ValueError(f"Unknown classical detector: {det}")
 
 
-def _build_reference_receiver(components, detector_type, *, channel_estimator=None, **options):
+def _build_reference_receiver(components, detector_type, *, channel_estimator=None, microbatch=None,
+                              re_chunk=None, **options):
     adapter, baseline = components.adapter, components.receiver
     tx = adapter.transmitter
     streams = components.stream_management
@@ -175,13 +192,20 @@ def _build_reference_receiver(components, detector_type, *, channel_estimator=No
         channel_estimator = baseline.channel_estimator
     kwargs = dict(precision=tx.precision, device=tx.device)
     detector = detector_type(output="bit", resource_grid=adapter.resource_grid,
-                             stream_management=streams, num_bits_per_symbol=2,
+                             stream_management=streams, num_bits_per_symbol=adapter.qm,
                              hard_out=False, **options, **kwargs)
+    for name, value in (("microbatch", microbatch), ("re_chunk", re_chunk)):
+        if value is not None and (type(value) is not int or value <= 0):
+            raise ValueError(f"Detector {name} must be a positive integer")
+    if re_chunk is not None:
+        detector._detector = DetectorReChunks(detector._detector, re_chunk)
+    if microbatch is not None:
+        detector = DetectorMicrobatch(detector, microbatch)
     rx = PUSCHReceiver(tx, channel_estimator=channel_estimator, stream_management=streams,
                        mimo_detector=detector, tb_decoder=baseline.decoder,
                        return_tb_crc_status=True, **kwargs)
     if channel_estimator == "perfect":
         return GenieReceiver(rx, baseline.decoder, adapter.layout_id, rx_grid_shape=baseline.rx_grid_shape,
-                             num_tx=adapter.num_tx)
+                             num_tx=adapter.num_tx, bit_shape=baseline.bit_shape)
     return BaselineReceiver(rx, channel_estimator, baseline.decoder, adapter.layout_id,
-                            rx_grid_shape=baseline.rx_grid_shape)
+                            rx_grid_shape=baseline.rx_grid_shape, bit_shape=baseline.bit_shape)

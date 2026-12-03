@@ -15,12 +15,13 @@ def main():
     parser.add_argument("--nrx", required=True, type=Path)
     parser.add_argument("--topology", required=True, choices=("u1r4", "u2r4"))
     parser.add_argument("--seed", required=True, type=int, choices=(42, 43))
+    parser.add_argument("--mcs", type=int, choices=(9, 16, 22), default=9)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
     try:
         output = output_path(args.output, args.b1, args.nrx)
-        manifest = check_training(args.b1, args.nrx, args.topology, args.seed, smoke=args.smoke)
+        manifest = check_training(args.b1, args.nrx, args.topology, args.seed, smoke=args.smoke, mcs=args.mcs)
         with shards.empty_output(output):
             shards.write_json(output / "manifest.json", manifest)
     except (OSError, ValueError, KeyError) as exc:

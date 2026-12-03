@@ -15,6 +15,7 @@ class OuterTransformer(nn.Module):
         self.layout_id = adapter.layout_id
         self.multi_user = adapter.layout_version == 2
         self.num_tx = adapter.num_tx
+        self.qm = adapter.qm if self.multi_user else 2
         embedding = []
         in_channels = 5 if config.noise_feature else 4
         if self.multi_user:
@@ -44,7 +45,7 @@ class OuterTransformer(nn.Module):
                                            dropout=config.dropout, activation="gelu",
                                            batch_first=True, norm_first=True)
         self.transformer = nn.TransformerEncoder(layer, config.num_layers, enable_nested_tensor=False)
-        self.readout = nn.Linear(config.d_model, 2 * self.num_tx)
+        self.readout = nn.Linear(config.d_model, self.qm * self.num_tx)
         # Created only when enabled, so configurations without it keep identical parameters and RNG use.
         self.chest = nn.Linear(config.d_model, 2) if config.chest_readout else None
 
@@ -97,6 +98,6 @@ class OuterTransformer(nn.Module):
             features.append(noise.expand(batch, 1, symbols, carriers))
         x = self._encode(torch.cat(features, dim=1))
         # Each RE's output channels are [UE, bit]. Gather the layout's RE order independently for each UE.
-        logits = self.readout(x).reshape(batch, symbols, carriers, self.num_tx, 2).permute(0, 3, 1, 2, 4)
-        indices = self.data_indices[None, :, :, None].expand(batch, -1, -1, 2)
+        logits = self.readout(x).reshape(batch, symbols, carriers, self.num_tx, self.qm).permute(0, 3, 1, 2, 4)
+        indices = self.data_indices[None, :, :, None].expand(batch, -1, -1, self.qm)
         return logits.flatten(2, 3).gather(2, indices).flatten(2)

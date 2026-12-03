@@ -1,0 +1,11 @@
+# 粗扫开发集。正式网格待标定后写定。
+name = "mcs16_u1r4_calibration"
+system = "../system/pusch_4prb_mcs16_u1r4.toml"
+channels = ["tdl-a", "tdl-c300", "double-tdl"]
+snr_db = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+seed_base = 772600000
+channel_seed_stride = 10000
+frames_per_point = 256
+batch_size = 16
+shard_frames = 256
+store_channel = true

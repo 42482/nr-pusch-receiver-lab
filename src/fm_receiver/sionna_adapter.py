@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 from .config.schema import require_legacy_layout
+from .config.pusch import mapper_order, v2_layout_id, validate_v2_codec
 
 
 def require_sionna_version():
@@ -45,6 +46,7 @@ class PuschAdapter:
         self.transmitter = transmitter
         self.pusch_config = pusch_config
         self.encoder = transmitter._tb_encoder
+        self.qm = int(pusch_config.tb.num_bits_per_symbol)
         self.mapper = transmitter._mapper
         self.layer_mapper = transmitter._layer_mapper
         self.resource_grid = transmitter.resource_grid
@@ -77,29 +79,14 @@ class PuschAdapter:
             raise RuntimeError("Unexpected layout_version=2 resource grid shape")
         self.data_mask = self.type_grid[:, 0] == 0
         self.data_re_indices = torch.stack([mask.nonzero() for mask in self.data_mask])
-        if self.data_re_indices.shape != (self.num_tx, 624, 2) or (
-                self.encoder.k, self.encoder.n) != (848, 1248):
+        if self.data_re_indices.shape != (self.num_tx, 624, 2) or self.encoder.n != 624 * self.qm:
             raise RuntimeError("Unexpected layout_version=2 PUSCH allocation")
+        self.codec_identity = validate_v2_codec(self.pusch_config, self.encoder, system.mcs_index)
 
-        identity = {
-            "layout_version": self.layout_version, "num_tx": self.num_tx, "num_rx_ant": self.num_rx_ant,
-            "num_tx_ant": system.num_tx_ant, "num_layers": system.num_layers,
-            "ue_table": [asdict(ue) for ue in ue_table],
-            "grid": {"fft_size": int(rg.fft_size), "num_ofdm_symbols": int(rg.num_ofdm_symbols),
-                     "subcarrier_spacing_hz": int(rg.subcarrier_spacing),
-                     "cyclic_prefix_samples": int(rg.cyclic_prefix_length),
-                     "slot_number": system.slot_number, "frame_number": system.frame_number,
-                     "n_cell_id": system.n_cell_id, "mcs_table": system.mcs_table, "mcs_index": system.mcs_index,
-                     "tb_size": int(self.encoder.k), "coded_bits": int(self.encoder.n)},
-        }
-        # Sorted compact JSON (UTF-8), then little-endian arrays in C order:
-        # type[UE, layer, symbol, subcarrier], pilots[UE, layer, pilot],
-        # data[UE, RE, (symbol, subcarrier)].
-        digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8"))
-        for tensor, dtype in ((self.type_grid, "<i4"), (rg.pilot_pattern.pilots, "<c8"),
-                              (self.data_re_indices, "<i8")):
-            digest.update(np.asarray(tensor.detach().cpu().numpy(), dtype=dtype).tobytes(order="C"))
-        self.layout_id = digest.hexdigest()[:16]
+        arrays = {"type_grid": self.type_grid.numpy(),
+                  "pilots": rg.pilot_pattern.pilots.detach().cpu().numpy(),
+                  "data_re_indices": self.data_re_indices.numpy()}
+        self.layout_id = v2_layout_id(system, ue_table, int(rg.cyclic_prefix_length), arrays)
 
     def transmit(self, tb_bits):
         if self.layout_version == 2 and (tb_bits.ndim != 3 or
@@ -173,6 +160,9 @@ class PuschAdapter:
         if self.layout_version == 2:
             value.update(layout_version=self.layout_version, num_tx=self.num_tx, num_rx_ant=self.num_rx_ant,
                          ue_table=[asdict(ue) for ue in self.ue_table], num_data_re=self.data_re_indices.shape[1])
+            if pc.tb.mcs_index != 9:
+                value.update(mcs_table=pc.tb.mcs_table, mcs_index=pc.tb.mcs_index,
+                             codec=self.codec_identity, data_re_order=mapper_order(self.qm))
         return value
 
 

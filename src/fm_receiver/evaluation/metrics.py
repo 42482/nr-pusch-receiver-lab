@@ -38,6 +38,37 @@ def ue_labels(ue_table):
               for index, ue in enumerate(ue_table))]
 
 
+class MapperCounts:
+    def __init__(self, qm, users):
+        self.qm = qm
+        self.bits = 0
+        self.errors = np.zeros((users, qm), dtype=np.int64)
+        self.saturated = np.zeros_like(self.errors)
+        self.bce = np.zeros((users, qm), dtype=np.float64)
+
+    def update(self, truth, llr):
+        import torch.nn.functional as F
+
+        if llr is None or llr.shape != truth.shape or not llr.isfinite().all():
+            raise ValueError("Expected finite Mapper LLRs in the layout's [B,U,E] order")
+        lanes = llr.reshape(len(llr), llr.shape[1], -1, self.qm)
+        target = truth.reshape_as(lanes)
+        self.bits += len(llr) * lanes.shape[2]
+        self.errors += ((lanes > 0) != target.bool()).sum((0, 2)).cpu().numpy()
+        self.saturated += lanes.abs().ge(20.).sum((0, 2)).cpu().numpy()
+        bce = F.binary_cross_entropy_with_logits(lanes, target.to(lanes.dtype), reduction="none")
+        self.bce += bce.double().sum((0, 2)).cpu().numpy()
+
+    def rows(self, ue_table):
+        for ue in ue_labels(ue_table)[1:]:
+            i = ue["ue"]
+            for lane in range(self.qm):
+                errors = int(self.errors[i, lane])
+                yield ue | {"bit_lane": lane, "mapper_total_bits": self.bits, "mapper_bit_errors": errors,
+                            "mapper_ber": errors / self.bits, "mapper_bce": float(self.bce[i, lane] / self.bits),
+                            "llr_abs_ge_20_rate": float(self.saturated[i, lane] / self.bits)}
+
+
 @dataclass
 class ErrorCounts:
     bit_errors: int = 0

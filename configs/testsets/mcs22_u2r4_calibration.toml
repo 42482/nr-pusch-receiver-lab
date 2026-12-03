@@ -1,0 +1,11 @@
+# 粗扫开发集。正式网格待标定后写定。
+name = "mcs22_u2r4_calibration"
+system = "../system/pusch_4prb_mcs22_u2r4.toml"
+channels = ["tdl-a", "tdl-c300", "double-tdl"]
+snr_db = [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+seed_base = 783200000
+channel_seed_stride = 10000
+frames_per_point = 256
+batch_size = 16
+shard_frames = 256
+store_channel = true

@@ -66,3 +66,17 @@ def load_channel_stats(path, layout_id, *, expected_sha256=None):
     rf, rt = arrays["R_f"], arrays["R_t"]
     covariance_checks(rf, rt)
     return rf.astype(np.complex64, copy=False), rt.astype(np.complex64, copy=False)
+
+
+def verify_covariance_reference(path, layout_id, metadata, rf, rt):
+    """Verify the calibration setup and exact matrices before binding a new layout."""
+    path = Path(path)
+    reference = shards.read_json(path.with_suffix(".json"))
+    fields = ("topology", "channel", "normalization", "device", "snr_db", "seed_base", "data_seed_rule",
+              "first_frame_id", "batches", "batch_size", "frames", "link_samples")
+    if any(reference.get(key) != metadata[key] for key in fields):
+        raise ValueError(f"Channel statistics calibration differs from {path}")
+    expected = load_channel_stats(path, layout_id)
+    if any(actual.dtype != saved.dtype or actual.tobytes() != saved.tobytes()
+           for actual, saved in zip((rf, rt), expected, strict=True)):
+        raise ValueError(f"Channel statistics matrix bytes differ from {path}")

@@ -1,0 +1,57 @@
+label = "nrx_mu_mcs22_u1r4"
+system = "../system/pusch_4prb_mcs22_u1r4.toml"
+
+[receiver]
+kind = "nrx"
+
+[source]
+repository = "https://github.com/NVlabs/neural_rx.git"
+commit = "b22b9ceccb7a7eb953314ae9ada5e847f6028324"
+
+[model.nrx]
+iterations = 2
+state_dim = 56
+init_units = [128, 128]
+aggregate_units = [[64], [64]]
+state_units = [[128, 128], [128, 128]]
+readout_units = [128]
+initial_channel_estimate = "ls-nearest"
+convolution = "sepconv"
+multiloss = true
+channel_auxiliary_loss = false
+
+[training]
+seeds = [42, 43]
+weight_decay = 1e-4
+gradient_clip = 1.0
+
+[training.overfit]
+frames = 64
+channel = "awgn"
+snr_db = 20.0
+seed_base = 100000
+max_steps = 4000
+eval_interval = 50
+mapper_ber_max = 1e-3
+
+[training.stages.nrx]
+steps = 40000
+learning_rate = 1e-3
+batch_size = 16
+microbatch = 4
+eval_interval = 250
+validation_frames = 4096
+patience = 161
+max_hours = 12.0
+
+[training.stages.nrx.data]
+channels = ["tdl-a"]
+channel_weights = [1.0]
+# 待标定后写定
+snr_db = [5.0, 21.0]
+train_seed_base = 1000000
+seed_stride = 1000000
+validation_seed_base = 50000000
+
+[data]
+shard_frames = 1024

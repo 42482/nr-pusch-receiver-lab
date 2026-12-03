@@ -231,6 +231,9 @@ def _formal_training(options):
 
 
 def _overfit_passed(metrics, options):
+    if options.mcs_index != 9 and (metrics["crc_failures"] != 0 or
+                                  any(ue["crc_failures"] for ue in metrics["per_ue"])):
+        return False
     return metrics["block_errors"] == 0 and (
         not STAGES[options.stage].check_mapper_ber or
         all(ue["mapper_ber"] <= options.overfit_config.mapper_ber_max
@@ -331,6 +334,8 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
     start_step, best_score, stale, previous_elapsed = 0, None, 0, 0.
     microbatch = options.microbatch
     option_values = asdict(options)
+    if options.mcs_index == 9:
+        option_values.pop("mcs_index")
     stage_config = {item.name: option_values[item.name] for item in fields(StageConfig)}
     model_keys = CHECKPOINT_NETWORKS if is_md else ("outer", "inner")
     model_config = {key: getattr(experiment.model, key) for key in model_keys}
@@ -593,11 +598,12 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
             status["status"] = "completed"
         if (is_md and not options.overfit and status["status"] == "completed"
                 and networks.md.config.variant in ("pdp", "cnn")):
-            with preserve_random_state():
-                md = MdReceiver(model.components, networks.md.config, det="kbest")
-                md.load_state_dict(networks.md.state_dict())
-                migrated = NeuralReceiverNetwork(model.components, front="md", md=md)
-                status["kbest_validation"] = {"det": "kbest", "llr_scale": 1., **run_validation(migrated)}
+            if options.mcs_index == 9:
+                with preserve_random_state():
+                    md = MdReceiver(model.components, networks.md.config, det="kbest")
+                    md.load_state_dict(networks.md.state_dict())
+                    migrated = NeuralReceiverNetwork(model.components, front="md", md=md)
+                    status["kbest_validation"] = {"det": "kbest", "llr_scale": 1., **run_validation(migrated)}
             if networks.md.pdp is not None:
                 status["pdp"] = _save_pdp(output, networks.md.pdp)
         save()

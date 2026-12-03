@@ -7,15 +7,21 @@ def require_finite(name, tensor):
         raise FloatingPointError(f"Non-finite values in {name}")
 
 
+def validate_output(bits, crc, llr, batch, users, tb_size, coded_bits):
+    if bits.shape != (batch, users, tb_size) or crc.shape != (batch, users) or llr.shape != (batch, users, coded_bits):
+        raise ValueError("Receiver TB, CRC or Mapper LLR axes differ from the configured PUSCH layout")
+
+
 class BaselineReceiver:
     """Official PUSCHReceiver with observable, explicitly injected components."""
 
-    def __init__(self, receiver, channel_estimator, decoder, layout_id, *, rx_grid_shape=None):
+    def __init__(self, receiver, channel_estimator, decoder, layout_id, *, rx_grid_shape=None, bit_shape=None):
         self.receiver = receiver
         self.channel_estimator = channel_estimator
         self.decoder = decoder
         self.layout_id = layout_id
         self.rx_grid_shape = rx_grid_shape
+        self.bit_shape = bit_shape
 
     def __call__(self, observation: ObservationBatch) -> ReceiverResult:
         return self._infer(observation)
@@ -57,6 +63,8 @@ class BaselineReceiver:
         finally:
             for handle in handles:
                 handle.remove()
+        if self.bit_shape is not None:
+            validate_output(bits, crc, intermediate["llr"], len(observation.y), *self.bit_shape)
         for name, value in intermediate.items():
             require_finite(name, value)
         require_finite("decoded bits", bits)
@@ -64,8 +72,8 @@ class BaselineReceiver:
 
 
 class GenieReceiver(BaselineReceiver):
-    def __init__(self, receiver, decoder, layout_id, *, rx_grid_shape, num_tx):
-        super().__init__(receiver, "perfect", decoder, layout_id, rx_grid_shape=rx_grid_shape)
+    def __init__(self, receiver, decoder, layout_id, *, rx_grid_shape, num_tx, bit_shape=None):
+        super().__init__(receiver, "perfect", decoder, layout_id, rx_grid_shape=rx_grid_shape, bit_shape=bit_shape)
         rx, antennas, symbols, carriers = rx_grid_shape
         self.csi_grid_shape = (rx, antennas, num_tx, 1, symbols, carriers)
 

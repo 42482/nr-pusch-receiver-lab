@@ -189,6 +189,24 @@ def build_report(directories, output, *, wide=False, analyses=()):
     if curves:
         links += " · BLER [PNG](bler_all.png) [PDF](bler_all.pdf) · BER [PNG](ber_all.png) [PDF](ber_all.pdf)"
     lines = ["# Paired receiver evaluation", "", links, ""]
+    for directory, _, _, _ in evaluations:
+        manifest = read_json(directory / "manifest.json")
+        pusch = manifest.get("pusch")
+        if pusch is None:
+            continue
+        if pusch != manifest["identity"].get("pusch"):
+            raise ValueError(f"Inconsistent PUSCH identity in {directory}")
+        lines += [f"- {directory}: table {pusch['mcs_table']} MCS {pusch['mcs_index']}, "
+                  f"Qm={pusch['num_bits_per_symbol']}, K/E={pusch['tb_size']}/{pusch['num_coded_bits']}, "
+                  f"target rate {pusch['target_coderate']:.5f}, TB/E {pusch['effective_information_coderate']:.5f}, "
+                  f"(TB+CRC)/E {pusch['effective_coderate_with_crc']:.5f}, "
+                  f"{pusch['ldpc_base_graph'].upper()}/Z={pusch['ldpc']['z']}, {pusch['codec']['tb_crc']}."]
+        for name, detector in manifest["receivers"].items():
+            options = ", ".join(f"{key}={detector[key]}" for key in ("k", "l", "beta", "microbatch", "re_chunk",
+                                                                    "candidate_chunk") if key in detector)
+            if options:
+                lines.append(f"  - {name} ({options})")
+        lines.append("")
     copies = {}
     for directory in analyses:
         manifest = read_json(directory / "manifest.json")

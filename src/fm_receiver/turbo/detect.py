@@ -11,6 +11,8 @@ class MapperPICDetector:
         adapter = components.adapter
         if adapter.layout_version != 2:
             raise ValueError("MMSE-PIC requires the layout-v2 PUSCH grid")
+        if adapter.pusch_config.tb.mcs_index != 9:
+            raise ValueError("C1 MMSE-PIC requires MCS 9")
         self.prior_shape = (adapter.num_tx, 1, adapter.encoder.n)
         tx = adapter.transmitter
         self.detector = MMSEPICDetector("bit", "maxlog", adapter.resource_grid, components.stream_management,

@@ -251,11 +251,15 @@ class MuDatasetTests(unittest.TestCase):
 
 class NrxMuProbeTests(unittest.TestCase):
     def test_pinned_tf_layout_and_grid_demapper(self):
-        result = subprocess.run([sys.executable, str(ROOT / "scripts/nrx_mu_probe.py")],
+        result = subprocess.run([sys.executable, str(ROOT / "scripts/nrx_mu_probe.py"),
+                                 "--mcs", "9", "--mcs", "16", "--mcs", "22"],
                                 cwd=ROOT, env={**os.environ, "CUDA_VISIBLE_DEVICES": "-1"},
-                                capture_output=True, text=True, timeout=120)
+                                capture_output=True, text=True, timeout=180)
         if result.returncode == 77:
             self.skipTest(result.stderr.strip())
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for users in (1, 2):
             self.assertIn(f"NRX ({users}, 4)", result.stdout)
+            for mcs, coded_bits in ((16, 2496), (22, 3744)):
+                self.assertIn(f"NRX MCS {mcs} ({users}, 4)", result.stdout)
+                self.assertIn(f"marker [2,{users},{coded_bits}]", result.stdout)

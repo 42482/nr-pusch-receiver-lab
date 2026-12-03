@@ -9,10 +9,11 @@ import numpy as np
 import torch
 
 from .artifacts import resolve_artifact, write_csv
-from .metrics import ErrorCounts, ue_labels, wilson95
+from .metrics import ErrorCounts, MapperCounts, ue_labels, wilson95
 from .oracle import _check_layout
 from ..builders import build_pusch
 from ..config.loader import link_from_dataset, parse_evaluation
+from ..config.pusch import V2_MCS
 from ..data import shards
 from ..data.datasets import select_points
 from ..data.schema import ObservationBatch
@@ -30,7 +31,8 @@ _COUNTS = ("total_blocks", "total_bits", "block_errors", "bit_errors", "crc_fail
 def _prediction_entries(path, dataset_sha256, manifest):
     recorded = shards.read_json(path / "manifest.json")
     if manifest.get("layout_version") == 2:
-        if any(recorded.get(key) != manifest[key] for key in shards.MU_LAYOUT_FIELDS):
+        if any(recorded.get(key) != manifest[key] for key in shards.MU_LAYOUT_FIELDS) or (
+                "codec" in manifest["layout"] and recorded.get("pusch") != shards.pusch_identity(manifest["layout"])):
             raise ValueError("NRX prediction layout or ordered UE table differs")
     else:
         shards.require_legacy_manifest(recorded, "NRX predictions", "Use a v2 dataset for multi-user replay.")
@@ -56,7 +58,7 @@ def _observation_digest_update(digest, layout_id, *arrays):
 
 
 def _point_batches(directory, entries, manifest, replay_sources, components, all_ids, shard_digest,
-                   *, perfect_csi=False, frame_limit=None):
+                   *, perfect_csi=False, frame_limit=None, mapper_metrics=False):
     parts, remaining = [], BATCH_SIZE
     layout, layout_id = manifest["layout"], manifest["layout_id"]
     multi_user = layout.get("layout_version") == 2
@@ -96,7 +98,7 @@ def _point_batches(directory, entries, manifest, replay_sources, components, all
             last_noise_batch = (stop + (BATCH_SIZE - 1 if stop == entry["frames"] else 0)) // BATCH_SIZE
             noise = entry.get("noise_batches", ())[start // BATCH_SIZE:last_noise_batch]
             parts.append((entry, (ids[part], y[part], no[part], tb[part]), replays, noise,
-                          csi[part] if perfect_csi else None))
+                          csi[part] if perfect_csi else None, truth["mapper_bits"][part] if mapper_metrics else None))
             remaining -= stop - start
             start = stop
             if remaining == 0:
@@ -312,7 +314,8 @@ def _resume_per_frame(output, manifest, selected, names, *, dataset_source, priv
 
 
 def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, observation_digest, on_result,
-                    frame_arrays, multi_user=False, *, specs, adapter, access, diagnostic_arrays):
+                    frame_arrays, multi_user=False, *, specs, adapter, access, diagnostic_arrays,
+                    mapper_counts=None, profiles=None):
     counts = {name: ErrorCounts() for name in names}
     total = 0
     for parts in batches:
@@ -325,6 +328,8 @@ def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, 
         batch = ObservationBatch(torch.from_numpy(ids), torch.from_numpy(y).to(device),
                                  torch.from_numpy(no).to(device)[:, None, None], layout_id)
         target = torch.from_numpy(tb).to(device)
+        if mapper_counts is not None:
+            mapper = torch.from_numpy(np.concatenate([part[5] for part in parts])).to(device)
         if frame_arrays is not None:
             frame_arrays["frame_ids"].append(ids)
         if "channel_reads" in access:
@@ -340,7 +345,9 @@ def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, 
             if spec.kind == "nrx":
                 continue
             receiver = receivers[spec.name]
-            if spec.perfect_csi:
+            if profiles is not None and spec.name in profiles:
+                result = profiles[spec.name].infer(receiver, batch, csi if spec.perfect_csi else None)
+            elif spec.perfect_csi:
                 result = receiver.infer_genie(batch, csi)
             elif spec.kind == "oracle-data":
                 result = receiver.infer_oracle_data(batch, tx_grid)
@@ -349,6 +356,8 @@ def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, 
             previous = None
             for name, round_result in zip(spec.logical_names, result if spec.iterations else (result,), strict=True):
                 counts[name].update(target, round_result, track_ues=multi_user)
+                if mapper_counts is not None:
+                    mapper_counts[name].update(mapper, round_result.llr)
                 if frame_arrays is not None:
                     _record_frames(frame_arrays, name, target, round_result, multi_user)
                 if diagnostic_arrays is not None and spec.kind in ("turbo", "t0-2d", "oracle-data"):
@@ -361,7 +370,7 @@ def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, 
                         diagnostic_arrays[f"{name}/{field}"].append(values.cpu().numpy())
                     previous = wrong
         start = 0
-        for entry, (part_ids, _, _, _), replays, noise, _ in parts:
+        for entry, (part_ids, _, _, _), replays, noise, _, _ in parts:
             end = start + len(part_ids)
             for source, reads in access.items():
                 _record_privileged_read(reads, entry, part_ids, source)
@@ -372,6 +381,8 @@ def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, 
                 for name, replay in replays.items():
                     result = replay(observation)
                     counts[name].update(target[part], result, track_ues=multi_user)
+                    if mapper_counts is not None:
+                        mapper_counts[name].update(mapper[part], result.llr)
                     if frame_arrays is not None:
                         _record_frames(frame_arrays, name, target[part], result, multi_user)
                     if on_result is not None:
@@ -390,7 +401,8 @@ def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, 
 @torch.inference_mode()
 def evaluate(directory, specs, output, root, *, device=None, points=None, resume=False, columns=None,
              stop=None, min_frames=None, target_block_errors=None, digest=None, on_result=None,
-             artifact_root=None, per_frame=False, frames_per_point=None, dataset_references=()):
+             artifact_root=None, per_frame=False, frames_per_point=None, dataset_references=(),
+             profile_detectors=False, mapper_metrics=False):
     """Evaluate one dataset, optionally saving per-frame results for point-wise restart."""
     directory = Path(directory)
     output = output_path(output, directory)
@@ -398,6 +410,11 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
     multi_user = metadata["schema_version"] == shards.MU_SCHEMA
     layout = {key: metadata[key] for key in shards.MU_LAYOUT_FIELDS} if multi_user else {}
     ue_table = layout.get("ue_table")
+    config = link_from_dataset(metadata["system_config"])
+    mcs_index = config.system.mcs_index
+    new_mcs = multi_user and mcs_index != 9
+    if (profile_detectors or mapper_metrics) and not multi_user:
+        raise ValueError("Detector profiling and Mapper metrics require a v2 link")
     dataset_sha256 = shards.sha256(directory / "manifest.json")
     for path in dataset_references:
         reference = shards.read_json(path)
@@ -444,10 +461,22 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
     if reserved.intersection(columns):
         raise ValueError("Constant columns cannot override metrics")
     records, sources, replay_sources = {}, {}, {}
+    detector_options = {}
+    has_explicit_detector_options = False
     for spec in specs:
         check_receiver_layout(spec.kind, layout.get("layout_version", 1),
-                              num_tx=layout.get("num_tx", 1), num_rx_ant=layout.get("num_rx_ant", 1))
+                              num_tx=layout.get("num_tx", 1), num_rx_ant=layout.get("num_rx_ant", 1), mcs_index=mcs_index)
         record = {"kind": spec.kind, "reference": spec.reference}
+        options = spec.detector_options(V2_MCS[mcs_index].qm if multi_user else 2, layout.get("num_tx", 1))
+        detector_options[spec.name] = options
+        explicit_options = any(getattr(spec, key) is not None for key in options)
+        has_explicit_detector_options |= explicit_options
+        if new_mcs or profile_detectors or mapper_metrics or explicit_options:
+            record.update(options)
+        if spec.det == "exhaustive-maxlog":
+            if frames_per_point is None:
+                raise ValueError("Exhaustive max-log requires a diagnostic frame limit")
+            record["k"] = 2 ** (V2_MCS[mcs_index].qm * layout["num_tx"])
         key = RECEIVER_REFERENCES[spec.kind]
         if key is not None and (spec.kind != "md" or spec.reference is not None):
             predictions = spec.kind == "nrx"
@@ -477,14 +506,14 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
         else:
             records[spec.name] = record
 
-    config = link_from_dataset(metadata["system_config"])
     device = resolve_device(device or config.runtime.device)
     provenance = collect(root)
     hashes = provenance["file_hashes"]
     identity = {"dataset_sha256": dataset_sha256, "device": device, "batch_size": BATCH_SIZE,
                 "receivers": {name: {key: record[key] for key in (
                     "kind", "sha256", "ce", "det", "stats_sha256", "perfect_csi", "variant",
-                    "iterations", "iteration", "trajectory") if key in record}
+                    "iterations", "iteration", "trajectory", "k", "l", "beta", "microbatch", "re_chunk",
+                    "candidate_chunk") if key in record}
                               for name, record in records.items()},
                 "receiver_order": list(records), "evaluation": asdict(rule), "columns": columns,
                 "points": [list(point) for point in selected], "source_hashes": hashes, **layout}
@@ -500,6 +529,13 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
         identity["frames_per_point"] = frames_per_point
     if per_frame:
         identity["per_frame"] = True
+    if new_mcs or profile_detectors or mapper_metrics or has_explicit_detector_options:
+        identity["pusch"] = shards.pusch_identity(metadata["layout"], mcs_index=mcs_index)
+    if profile_detectors:
+        identity["profile_detectors"] = True
+    if mapper_metrics:
+        identity["mapper_metrics"] = True
+    mapper_metrics = new_mcs or mapper_metrics or profile_detectors
     output.mkdir(parents=True, exist_ok=resume)
     with shards.writer_lock(output):
         manifest_path = output / "manifest.json"
@@ -525,13 +561,15 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
             record = records[spec.logical_names[0]]
             if spec.kind == "classical":
                 receivers[spec.name] = build_receiver(spec.kind, components, ce=spec.ce, det=spec.det,
-                                                      stats=record.get("stats"), stats_sha256=record.get("stats_sha256"))
+                                                      stats=record.get("stats"), stats_sha256=record.get("stats_sha256"),
+                                                      **detector_options[spec.name])
             elif spec.kind == "turbo":
                 receivers[spec.name] = build_receiver(spec.kind, components, variant=spec.variant,
                                                       iterations=spec.iterations)
             elif spec.kind != "nrx":
                 receivers[spec.name] = build_receiver(spec.kind, components, checkpoint=sources.get(spec.name),
                                                       checkpoint_sha256=record.get("sha256"), device=device, hashes=hashes,
+                                                      **detector_options[spec.name],
                                                       **({"variant": spec.variant, "det": spec.det}
                                                          if spec.kind == "md" else {}))
             if frames_per_point is not None and spec.kind in ("t0-2d", "oracle-data", "turbo"):
@@ -552,6 +590,12 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
                     "paired_observations": True, "restarted_from_beginning": resume, **layout, **csi_identity}
         if privileged:
             manifest.update(privileged_access=privileged, **access)
+        if "pusch" in identity:
+            manifest["pusch"] = identity["pusch"]
+        if mapper_metrics:
+            manifest["mapper_metrics"] = ([entry["mapper_metrics"] for entry in entries] if per_frame else [])
+            for record in manifest["mapper_metrics"]:
+                shards.verify_file(output, record["path"], record["sha256"])
         if multi_user and (frames_per_point is not None or rule.stop == "adaptive"
                            or metadata.get("diagnostic") or metadata.get("formal") is False):
             manifest.update(diagnostic=True, formal=False)
@@ -566,14 +610,23 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
                 input_digest, observation_digest = hashlib.sha256(), hashlib.sha256()
                 batches = _point_batches(directory, grouped[channel, snr], metadata, replay_sources, components,
                                          all_ids, input_digest if rule.digest == "shard" else None,
-                                         perfect_csi=bool(genie_names), frame_limit=frames_per_point)
+                                         perfect_csi=bool(genie_names), frame_limit=frames_per_point,
+                                         mapper_metrics=mapper_metrics)
+                mapper_counts = ({name: MapperCounts(components.adapter.qm, layout["num_tx"]) for name in records}
+                                 if mapper_metrics else None)
+                profiles = None
+                if profile_detectors:
+                    from .detector_profile import DetectorProfile
+                    profiles = {spec.name: DetectorProfile(components.adapter, device) for spec in specs
+                                if spec.kind in ("b0", "classical", "ep", "kbest")}
                 frame_arrays = defaultdict(list) if per_frame else None
                 diagnostic_arrays = defaultdict(list) if round_diagnostics else None
                 reads = {source: {} for source in privileged}
                 counts = _evaluate_point(batches, device, layout_id, records, receivers, rule,
                                          input_digest, observation_digest, on_result, frame_arrays, multi_user,
                                          specs=specs, adapter=components.adapter, access=reads,
-                                         diagnostic_arrays=diagnostic_arrays)
+                                         diagnostic_arrays=diagnostic_arrays, mapper_counts=mapper_counts,
+                                         profiles=profiles)
                 point_rows = [{"receiver": name, "kind": records[name]["kind"], "channel": channel,
                                "snr_db": snr, "input_sha256": input_digest.hexdigest(),
                                "observation_sha256": observation_digest.hexdigest(), **row, **columns}
@@ -601,6 +654,16 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
                         entry["round_diagnostics"] = record
                     else:
                         manifest["round_diagnostics"].append(record | {"channel": channel, "snr_db": snr})
+                if mapper_metrics:
+                    relative = f"mapper_metrics/{index:06d}.json"
+                    shards.write_json(output / relative, {"channel": channel, "snr_db": snr, "rows": [
+                        {"receiver": name, **row} for name, counter in mapper_counts.items() for row in counter.rows(ue_table)],
+                        **({"detectors": {name: profile.summary() for name, profile in profiles.items()}}
+                           if profiles is not None else {})})
+                    record = {"path": relative, "sha256": shards.sha256(output / relative)}
+                    manifest["mapper_metrics"].append(record)
+                    if per_frame:
+                        entry["mapper_metrics"] = record
                 rows.extend(point_rows)
                 shards.write_json(output / "metrics.json", rows)
                 for source, records_read in reads.items():

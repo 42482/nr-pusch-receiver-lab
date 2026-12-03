@@ -16,7 +16,8 @@ from types import SimpleNamespace
 import numpy as np
 
 from ..config.schema import require_nrx_layout
-from ..data.shards import (MU_LAYOUT_FIELDS, Reader, dataset, empty_output, load_npz, read_json, read_manifest,
+from ..config.pusch import validate_v2_codec
+from ..data.shards import (MU_LAYOUT_FIELDS, Reader, dataset, empty_output, load_npz, pusch_identity, read_json, read_manifest,
                            require_legacy_manifest, save_npz, sha256, verify_file, write_json, writer_lock)
 from ..evaluation.metrics import ue_labels
 from ..paths import output_path, require_empty_output
@@ -123,6 +124,14 @@ class Frontend:
         type_grid = rg.build_type_grid().numpy()
         pilots = rg.pilot_pattern.pilots.numpy()
         if self.layout_version == 2:
+            self.encoder = tx._tb_encoder
+            for pc in pcs:
+                validate_v2_codec(pc, self.encoder, s["mcs_index"])
+            if s["mcs_index"] != 9:
+                pusch = pusch_identity(metadata["layout"])
+                if experiment.get("pusch") != pusch:
+                    raise ValueError("NRX experiment and dataset PUSCH identities differ")
+                self.layout["pusch"] = pusch
             indices = np.stack([np.argwhere(user_grid[0] == 0) for user_grid in type_grid])
             for name, actual, dtype in (("type_grid", type_grid, "<i4"), ("pilots", pilots, "<c8"),
                                         ("data_re_indices", indices, "<i8")):
@@ -210,6 +219,11 @@ def environment(tf):
 
 
 def predict_dataset(frontend, path, output, checkpoint_id, implementation, *, training=None):
+    if getattr(frontend, "layout_version", 1) == 2 and "pusch" in frontend.layout:
+        dataset_manifest = read_manifest(path)
+        if (dataset_manifest["layout_id"] != frontend.layout_id
+                or pusch_identity(dataset_manifest["layout"]) != frontend.layout["pusch"]):
+            raise ValueError("NRX predictions require the dataset for the frontend's MCS and layout")
     output.mkdir(parents=True, exist_ok=True)
     manifest = {"status": "running", "layout_id": frontend.layout_id,
                 "dataset_sha256": sha256(path / "manifest.json"), "checkpoint": checkpoint_id, "shards": [],
@@ -297,7 +311,9 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
     multi_user = getattr(frontend, "layout_version", 1) == 2
     if (validation.manifest["layout_id"] != frontend.layout_id
             or validation.manifest.get("layout_version", 1) != (2 if multi_user else 1)
-            or multi_user and any(validation.manifest[key] != value for key, value in frontend.layout.items())):
+            or multi_user and any(validation.manifest.get(key) != frontend.layout[key] for key in MU_LAYOUT_FIELDS)
+            or multi_user and "pusch" in frontend.layout
+            and pusch_identity(validation.manifest["layout"]) != frontend.layout["pusch"]):
         raise ValueError("NRX training and validation dataset layouts differ")
     ue_table = frontend.layout["ue_table"] if multi_user else None
     batch_size = options["batch_size"]
@@ -326,6 +342,8 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
     identity = {"experiment": experiment_fingerprint(experiment), "seed": args.seed, "overfit": args.overfit,
                 "training_data": sha256(args.dataset / "manifest.json"),
                 "validation_data": sha256(args.validation / "manifest.json")}
+    if multi_user and "pusch" in frontend.layout:
+        identity.update(layout_id=frontend.layout_id, pusch=frontend.layout["pusch"])
     if multi_user and args.overfit:
         recorded = train_data.manifest["identity"]
         schedule = recorded.get("data", {}).get("overfit_config", {})
@@ -625,6 +643,9 @@ def main(root):
             return train(args, root, experiment, frontend, reader, tf, implementation)
         size = min(experiment["training"]["batch_size"], metadata["shards"][0]["frames"])
         obs, truth = reader.fetch(0, size)
+        if frontend.layout_version == 2:
+            np.testing.assert_array_equal(frontend.encoder(tf.cast(truth["tb_bits"], tf.float32)).numpy(),
+                                          truth["mapper_bits"])
         frontend.build(obs["y"], truth["mapper_bits"])
         logits = frontend.predict(obs["y"]).numpy()
         direct = frontend.inference(frontend.inputs(obs["y"]), [0])[0].numpy()
@@ -639,6 +660,10 @@ def main(root):
         saved = read_json(args.checkpoint_dir / "manifest.json")
         if saved["identity"]["experiment"] != experiment_fingerprint(experiment):
             raise ValueError("Inference experiment differs from training")
+        if experiment.get("pusch") is not None and (
+                saved["identity"].get("pusch") != frontend.layout["pusch"]
+                or saved["identity"].get("layout_id") != frontend.layout_id):
+            raise ValueError("NRX checkpoint PUSCH identity differs from the inference layout")
         if selection == "last":
             path, training = last_checkpoint(args.checkpoint_dir, saved)
         else:

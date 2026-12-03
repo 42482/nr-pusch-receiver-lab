@@ -4,6 +4,7 @@
 import argparse
 from dataclasses import replace
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -19,6 +20,7 @@ UNAVAILABLE = 77
 
 def _tf_probe(directory, upstream_path):
     import numpy as np
+    from fm_receiver.config.pusch import validate_v2_codec
     from fm_receiver.data.shards import load_npz, read_json, save_npz, verify_file
     from fm_receiver.nrx.native import configure
 
@@ -57,6 +59,11 @@ def _tf_probe(directory, upstream_path):
         pc.check_config()
         pcs.append(pc)
     tx = PUSCHTransmitter(pcs, return_bits=False, output_domain="freq")
+    for pc in pcs:
+        codec = validate_v2_codec(pc, tx._tb_encoder, s["mcs_index"])
+        np.testing.assert_equal(codec, metadata["codec"])
+    np.testing.assert_array_equal(tx._tb_encoder(tf.constant(fixture["tb_bits"])).numpy(), fixture["mapper_bits"])
+    coded_bits = int(tx._tb_encoder.n)
     rg = tx.resource_grid
     type_grid = rg.build_type_grid().numpy()
     coordinates = np.stack([np.argwhere(grid[0] == 0) for grid in type_grid])
@@ -92,7 +99,7 @@ def _tf_probe(directory, upstream_path):
         return llr
 
     y = tf.constant(fixture["y"])
-    llr = tf.ensure_shape(predict(y), [batch, users, 1248])
+    llr = tf.ensure_shape(predict(y), [batch, users, coded_bits])
     tf.debugging.assert_all_finite(llr, "NRX inference logits")
 
     class GridLogits(tf.keras.layers.Layer):
@@ -106,23 +113,24 @@ def _tf_probe(directory, upstream_path):
     for name in ("marker", "oracle_grid"):
         marked._cgnn.grid = tf.constant(fixture[name])
         gathered, _ = marked(inputs(y), [0])
-        probe[name] = tf.ensure_shape(gathered, [batch, users, 1248]).numpy()
+        probe[name] = tf.ensure_shape(gathered, [batch, users, coded_bits]).numpy()
     save_npz(directory / "marker.npz", marker=probe["marker"])
     for name, values in (("prediction", llr.numpy()), ("oracle", probe["oracle_grid"])):
         save_npz(directory / f"{name}.npz", frame_ids=fixture["frame_ids"],
                  layout_id=fixture["layout_id"], llr=values)
 
 
-def _main_probe(directory, nrx_python, upstream_path, users):
+def _main_probe(directory, nrx_python, upstream_path, users, mcs=9):
     import numpy as np
     import torch
     from fm_receiver.config import LinkConfig
     from fm_receiver.data.shards import load_npz, predictions, save_npz, write_json
     from fm_receiver.e2e_model import E2EModel
+    from fm_receiver.receivers.nrx import NrxReplayReceiver
 
     config = LinkConfig()
     config = replace(config, system=replace(config.system, layout_version=2, num_tx=users,
-                                            num_rx_ant=4, n_rntis=(1, 2)[:users]),
+                                            num_rx_ant=4, n_rntis=(1, 2)[:users], mcs_index=mcs),
                      dmrs=replace(config.dmrs, ports=(0, 2)[:users]))
     torch.set_num_threads(config.runtime.cpu_threads)
     with torch.inference_mode():
@@ -132,18 +140,21 @@ def _main_probe(directory, nrx_python, upstream_path, users):
         layout = adapter.metadata()
         frame_ids = batch.observation.frame_ids.numpy()
         indices = adapter.data_re_indices.numpy()
-        marker = np.arange(2 * users * 14 * 48 * 2, dtype=np.float32).reshape(2, users, 14, 48, 2)
+        qm = adapter.qm
+        marker = np.arange(2 * users * 14 * 48 * qm, dtype=np.float32).reshape(2, users, 14, 48, qm)
         oracle_grid = np.zeros_like(marker)
         oracle_llr = (40 * batch.labels.mapper_bits - 20).numpy()
         expected = []
         for ue, (symbols, subcarriers) in enumerate(indices.transpose(0, 2, 1)):
             expected.append(marker[:, ue][:, symbols, subcarriers].reshape(2, -1))
-            oracle_grid[:, ue][:, symbols, subcarriers] = oracle_llr[:, ue].reshape(2, -1, 2)
-        write_json(directory / "config.json", {**config.to_dict(), "ue_table": layout["ue_table"]})
+            oracle_grid[:, ue][:, symbols, subcarriers] = oracle_llr[:, ue].reshape(2, -1, qm)
+        write_json(directory / "config.json", {**config.to_dict(), "ue_table": layout["ue_table"],
+                                               "codec": adapter.codec_identity})
         save_npz(directory / "main.npz", type_grid=adapter.type_grid.numpy(), frame_ids=frame_ids,
                  layout_id=np.asarray(adapter.layout_id),
                  pilots=adapter.resource_grid.pilot_pattern.pilots.cpu().numpy(),
-                 data_re_indices=indices, y=batch.observation.y.numpy(), marker=marker, oracle_grid=oracle_grid)
+                 data_re_indices=indices, y=batch.observation.y.numpy(), marker=marker, oracle_grid=oracle_grid,
+                 tb_bits=batch.labels.tb_bits.numpy(), mapper_bits=batch.labels.mapper_bits.numpy())
         subprocess.run([str(nrx_python), "-I", str(Path(__file__).resolve()), "--worker", str(directory),
                         "--upstream", str(upstream_path)], check=True)
         output = load_npz(directory / "marker.npz")
@@ -152,13 +163,23 @@ def _main_probe(directory, nrx_python, upstream_path, users):
             saved = predictions(directory / f"{name}.npz", frame_ids, layout, adapter.layout_id)
             if name == "oracle":
                 np.testing.assert_array_equal(saved["llr"], oracle_llr)
-            decoded, crc = model.receiver.decoder(torch.from_numpy(saved["llr"]))
+            # Use the same replay receiver as paired evaluation.
+            replay = NrxReplayReceiver(model.components, frame_ids, batch.observation.y.numpy(), saved["llr"],
+                                       adapter.layout_id, layout=json.loads(json.dumps(layout)),
+                                       no=batch.observation.no.reshape(-1).expand(len(frame_ids)).numpy())
+            obs = replace(batch.observation, no=batch.observation.no.reshape(-1).expand(len(frame_ids)))
+            result = replay(obs)
+            decoded, crc = result.tb_hat, result.tb_crc
             np.testing.assert_equal(tuple(decoded.shape), tuple(batch.labels.tb_bits.shape))
             np.testing.assert_equal(tuple(crc.shape), (2, users))
         torch.testing.assert_close(decoded, batch.labels.tb_bits, rtol=0, atol=0)
         torch.testing.assert_close(crc, torch.ones_like(crc), rtol=0, atol=0)
-        print(f"NRX ({users}, 4): grid/pilots/RE bytes, marker [2,{users},1248], TF inference and BP20 replay passed",
-              flush=True)
+        if mcs == 9:
+            print(f"NRX ({users}, 4): grid/pilots/RE bytes, marker [2,{users},1248], TF inference and BP20 replay passed",
+                  flush=True)
+        else:
+            print(f"NRX MCS {mcs} ({users}, 4): codec/grid/pilots/RE and Mapper bytes, marker "
+                  f"[2,{users},{adapter.encoder.n}], TF inference, BP20 TB/CRC errors 0/0", flush=True)
 
 
 def main():
@@ -167,6 +188,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nrx-python", type=Path, default=ROOT / ".conda/nrx-reference/bin/python")
     parser.add_argument("--upstream", type=Path)
+    parser.add_argument("--mcs", type=int, choices=(9, 16, 22), action="append")
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     lock = read_json(ROOT / "environments/nrx/upstream.json")
@@ -181,8 +203,9 @@ def main():
     # Keep the Conda executable path, including its symlink, for prefix resolution.
     nrx_python = args.nrx_python.absolute()
     with TemporaryDirectory(prefix="nrx-mu-probe-") as temporary:
-        for users in (1, 2):
-            _main_probe(Path(temporary), nrx_python, upstream, users)
+        for mcs in args.mcs or (9,):
+            for users in (1, 2):
+                _main_probe(Path(temporary), nrx_python, upstream, users, mcs)
     return 0
 
 

@@ -5,8 +5,9 @@ import json
 from pathlib import Path
 
 from .. import provenance
+from ..config.pusch import V2_MCS
 from ..config.schema import require_nrx_layout
-from ..data.shards import fingerprint, require_legacy_manifest
+from ..data.shards import fingerprint, pusch_identity, require_legacy_manifest
 
 
 TOPOLOGY_FIELDS = ("layout_version", "num_tx", "num_rx_ant", "ue_table")
@@ -46,6 +47,8 @@ def resolve_native_experiment(experiment, root, upstream):
     if system.layout_version == 2:
         resolved.update(layout_version=2, num_tx=system.num_tx, num_rx_ant=system.num_rx_ant,
                         ue_table=[asdict(ue) for ue in experiment.link.ue_table])
+        if system.mcs_index != 9:
+            resolved["pusch"] = pusch_identity(V2_MCS[system.mcs_index].layout, mcs_index=system.mcs_index)
     # Match what the native process sees, including lists for TOML tuples.
     return json.loads(json.dumps(resolved))
 
@@ -67,6 +70,12 @@ def experiment_fingerprint(experiment):
         value["system_config"] = {key: config[key] for key in ("system", "dmrs")}
         if multi_user:
             value.update({key: experiment[key] for key in TOPOLOGY_FIELDS})
+            mcs = config["system"]["mcs_index"]
+            if mcs != 9:
+                expected = pusch_identity(V2_MCS[mcs].layout, mcs_index=mcs)
+                if experiment.get("pusch") != expected:
+                    raise ValueError("NRX descriptor PUSCH identity differs from the configured MCS")
+                value["pusch"] = expected
     else:
         raise ValueError("Unsupported native NRX experiment format")
     return fingerprint(value)

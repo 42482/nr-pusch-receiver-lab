@@ -12,6 +12,7 @@ import tempfile
 import numpy as np
 
 from ..config.schema import require_legacy_layout
+from ..config.pusch import V2_MCS, mapper_order, v2_layout_id
 from ..paths import require_empty_output
 
 SCHEMA = 1
@@ -175,7 +176,17 @@ def require_legacy_manifest(manifest, consumer, support):
         require_legacy_layout(section.get("layout_version", 1), consumer, support)
 
 
-def validate_manifest_layout(manifest):
+def pusch_identity(layout, *, mcs_index=9):
+    mcs_index = layout.get("mcs_index", mcs_index)
+    mcs = V2_MCS[mcs_index]
+    keys = ("num_bits_per_symbol", "tb_size", "num_coded_bits", "target_coderate",
+            "effective_information_coderate", "num_code_blocks", "ldpc", "ldpc_base_graph")
+    return {"mcs_table": 1, "mcs_index": mcs_index, **{key: layout[key] for key in keys},
+            "effective_coderate_with_crc": (mcs.tb_size + 16) / (624 * mcs.qm),
+            "codec": layout.get("codec", mcs.codec)}
+
+
+def validate_manifest_layout(manifest, directory=None):
     if manifest.get("schema_version") == SCHEMA:
         require_legacy_manifest(manifest, "Dataset schema 1", "Schema 2 is required for multi-user data.")
         return
@@ -192,10 +203,27 @@ def validate_manifest_layout(manifest):
     config = link_from_dataset(manifest["system_config"])
     s = config.system
     ue_table = json.loads(json.dumps([asdict(ue) for ue in config.ue_table]))
-    if (s.layout_version != 2 or (s.num_tx, s.num_rx_ant) != topology or fields["ue_table"] != ue_table
-            or tuple(layout.get(key) for key in ("num_ofdm_symbols", "fft_size", "tb_size", "num_coded_bits"))
-            != (14, 48, 848, 1248)):
+    if s.layout_version != 2 or (s.num_tx, s.num_rx_ant) != topology or fields["ue_table"] != ue_table:
         raise ValueError("Multi-user dataset layout or ordered UE table differs from the link configuration")
+    mcs = V2_MCS[s.mcs_index]
+    expected = mcs.layout
+    if s.mcs_index == 9:
+        expected.update(mcs_table=1, mcs_index=9, codec=mcs.codec)
+        required = ("num_ofdm_symbols", "fft_size", "tb_size", "num_coded_bits")
+        expected = {key: value for key, value in expected.items() if key in layout or key in required}
+    else:
+        expected.update(mcs_table=1, mcs_index=s.mcs_index, codec=mcs.codec, cyclic_prefix_samples=4,
+                        data_re_order=mapper_order(mcs.qm))
+    if fingerprint({key: layout.get(key) for key in expected}) != fingerprint(expected):
+        raise ValueError("Multi-user dataset layout or codec differs from the configured MCS")
+    if directory is not None and s.mcs_index != 9:
+        path = verify_file(directory, manifest["layout_file"], manifest["layout_sha256"])
+        grid = load_npz(path, fields={"type_grid", "pilots", "data_re_indices"}, field_error="Unexpected layout fields")
+        if (grid["type_grid"].shape != (s.num_tx, 1, 14, 48)
+                or grid["pilots"].shape != (s.num_tx, 1, 48)
+                or grid["data_re_indices"].shape != (s.num_tx, 624, 2)
+                or v2_layout_id(s, config.ue_table, layout["cyclic_prefix_samples"], grid) != fields["layout_id"]):
+            raise ValueError("Multi-user dataset layout arrays or layout ID differ from the configured MCS")
 
 
 def read_manifest(path, *, consumer=None, support=None):
@@ -204,7 +232,7 @@ def read_manifest(path, *, consumer=None, support=None):
         require_legacy_manifest(manifest, consumer, support)
     if manifest.get("schema_version") not in (SCHEMA, MU_SCHEMA) or manifest.get("status") != "completed":
         raise ValueError(f"Incomplete/unsupported dataset: {path}")
-    validate_manifest_layout(manifest)
+    validate_manifest_layout(manifest, path)
     sizes = [entry["frames"] for entry in manifest["shards"]]
     if not sizes or any(type(size) is not int or size <= 0 for size in sizes) or sum(sizes) != manifest["frames"]:
         raise ValueError("Dataset frame count differs")

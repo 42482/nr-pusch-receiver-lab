@@ -19,6 +19,8 @@ def _check_layout(directory, manifest, adapter):
     expected = adapter.metadata()
     fields = ("layout_id", "num_ofdm_symbols", "fft_size", "num_bits_per_symbol", "tb_size",
               "num_coded_bits", "num_data_re")
+    if "codec" in expected:
+        fields += ("mcs_table", "mcs_index", "codec", "ldpc", "ldpc_base_graph", "data_re_order")
     if manifest["layout_id"] != adapter.layout_id or any(
             manifest["layout"].get(key) != expected[key] for key in fields):
         raise ValueError("Dataset layout metadata differs from the configured PUSCH layout")

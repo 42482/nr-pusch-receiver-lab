@@ -15,6 +15,7 @@ from ..sionna_adapter import CodingAdapter
 from ..training.checkpoint import checkpoint_model_config, checkpoint_source_changes, read_checkpoint
 from ..training.stages import STAGES
 from .neural import NeuralReceiver, NeuralReceiverNetwork
+from .detection import resolve_k
 from .nrx import NrxReplayReceiver
 from ..turbo.receiver import ITERATIONS, VARIANTS
 
@@ -34,7 +35,8 @@ def _validate_turbo(variant, iterations):
 
 
 def _validate_classical(ce, det, stats, stats_sha256):
-    if ce not in ("ls", "lmmse-robust", "lmmse-stats", "genie") or det not in ("lmmse", "kbest"):
+    if (ce not in ("ls", "lmmse-robust", "lmmse-stats", "genie")
+            or det not in ("lmmse", "kbest", "exhaustive-maxlog")):
         raise ValueError("Classical receivers require valid ce and det options")
     if ce == "lmmse-stats":
         if not isinstance(stats, (str, Path)) or not str(stats).strip():
@@ -73,8 +75,28 @@ class ReceiverSpec:
     stats_sha256: str | None = None
     variant: str | None = None
     iterations: int | None = None
+    k: int | None = None
+    l: int | None = None  # noqa: E741
+    beta: float | None = None
+    microbatch: int | None = None
+    re_chunk: int | None = None
+    candidate_chunk: int | None = None
 
     def __post_init__(self):
+        for name in ("k", "l", "microbatch", "re_chunk", "candidate_chunk"):
+            value = getattr(self, name)
+            if value is not None and (type(value) is not int or value < 1):
+                raise ValueError(f"Detector option {name} must be a positive integer")
+        if self.k is not None and self.kind != "kbest" and self.det != "kbest":
+            raise ValueError("k requires a K-best detector")
+        if (self.l is not None or self.beta is not None) and self.kind != "ep":
+            raise ValueError("l and beta require an EP detector")
+        if self.beta is not None and (type(self.beta) not in (int, float) or not 0 <= self.beta <= 1):
+            raise ValueError("EP beta must be in [0, 1]")
+        if self.candidate_chunk is not None and self.det != "exhaustive-maxlog":
+            raise ValueError("candidate_chunk requires exhaustive-maxlog")
+        if (self.microbatch is not None or self.re_chunk is not None) and self.kind not in ("classical", "kbest", "ep"):
+            raise ValueError("Detector chunk options require a classical detector")
         if self.kind != "turbo" and self.iterations is not None:
             raise ValueError("Iterations require kind=turbo")
         if self.kind == "classical":
@@ -106,18 +128,30 @@ class ReceiverSpec:
             return (self.name,)
         return tuple(f"{self.name}@{step}" for step in range(1, self.iterations + 1))
 
+    def detector_options(self, qm, users):
+        options = {key: getattr(self, key) for key in ("microbatch", "re_chunk") if getattr(self, key) is not None}
+        if self.kind == "kbest" or self.det == "kbest":
+            options["k"] = resolve_k(qm, users, self.k)
+        if self.kind == "ep":
+            options.update(l=10 if self.l is None else self.l, beta=0.9 if self.beta is None else self.beta)
+        if self.det == "exhaustive-maxlog":
+            options.setdefault("re_chunk", 16)
+            options["candidate_chunk"] = 128 if self.candidate_chunk is None else self.candidate_chunk
+        return options
+
 
 def parse_receiver(value):
     name, sep, description = value.partition("=")
     kind, separator, options = description.partition(":")
     if not sep or not name or not re.fullmatch(r"[\w.-]+", name) or kind not in RECEIVER_REFERENCES:
         raise ValueError(f"Expected receiver NAME=KIND[:key=value,...]: {value}")
-    if kind in ("classical", "md", "turbo"):
-        allowed = {"classical": ("ce", "det", "stats", "stats_sha256"),
-                   "md": ("variant", "det", "checkpoint", "checkpoint_sha256"),
-                   "turbo": ("variant", "iterations")}[kind]
+    if kind in ("classical", "md", "turbo", "kbest", "ep"):
+        chunks = ("microbatch", "re_chunk")
+        allowed = {"classical": ("ce", "det", "stats", "stats_sha256", "k", "candidate_chunk", *chunks),
+                   "md": ("variant", "det", "checkpoint", "checkpoint_sha256", "k"),
+                   "turbo": ("variant", "iterations"), "kbest": ("k", *chunks), "ep": ("l", "beta", *chunks)}[kind]
         parsed = {}
-        for item in options.split(","):
+        for item in options.split(",") if separator else ():
             key, equals, option = item.partition("=")
             if key not in allowed or key in parsed or not equals or not option.strip():
                 raise ValueError(f"Invalid {kind} receiver option: {item!r}")
@@ -128,6 +162,9 @@ def parse_receiver(value):
             if parsed["iterations"] != str(ITERATIONS):
                 raise ValueError("Turbo receivers require iterations=4")
             parsed["iterations"] = ITERATIONS
+        for key in ("k", "l", "microbatch", "re_chunk", "candidate_chunk", "beta"):
+            if key in parsed:
+                parsed[key] = float(parsed[key]) if key == "beta" else int(parsed[key])
         return ReceiverSpec(name, kind, **parsed)
     key = RECEIVER_REFERENCES[kind]
     option, equals, reference = options.partition("=")
@@ -140,7 +177,7 @@ def parse_receiver(value):
     return ReceiverSpec(name, kind, reference)
 
 
-def check_receiver_layout(kind, layout_version, *, num_tx=1, num_rx_ant=1):
+def check_receiver_layout(kind, layout_version, *, num_tx=1, num_rx_ant=1, mcs_index=9):
     if kind == "b1":
         require_b1_layout(layout_version, num_tx, num_rx_ant)
     if kind == "nrx":
@@ -151,6 +188,8 @@ def check_receiver_layout(kind, layout_version, *, num_tx=1, num_rx_ant=1):
         require_legacy_layout(layout_version, *_LAYOUT_SUPPORT[kind])
     if kind in ("kbest", "ep", "classical", "turbo", "t0-2d", "oracle-data") and layout_version != 2:
         raise ValueError(f"Receiver {kind} requires layout_version=2")
+    if kind in ("turbo", "t0-2d", "oracle-data") and mcs_index != 9:
+        raise ValueError(f"Receiver {kind} requires MCS 9")
 
 
 def load_networks(checkpoint_path, components, codec, device, *, hashes=None, sha256=None):
@@ -180,10 +219,12 @@ def load_networks(checkpoint_path, components, codec, device, *, hashes=None, sh
 
 def build_receiver(kind, components, codec=None, *, checkpoint=None, device=None,
                    nrx_predictions=None, hashes=None, checkpoint_sha256=None,
-                   ce=None, det=None, stats=None, stats_sha256=None, variant=None, iterations=None):
+                   ce=None, det=None, stats=None, stats_sha256=None, variant=None, iterations=None,
+                   k=None, l=None, beta=None, microbatch=None, re_chunk=None, candidate_chunk=None):  # noqa: E741
     """Use frame_ids, y, llr and layout_id as NRX replay arguments, plus layout and no for v2."""
     adapter = components.adapter
-    check_receiver_layout(kind, adapter.layout_version, num_tx=adapter.num_tx, num_rx_ant=adapter.num_rx_ant)
+    check_receiver_layout(kind, adapter.layout_version, num_tx=adapter.num_tx, num_rx_ant=adapter.num_rx_ant,
+                          mcs_index=adapter.pusch_config.tb.mcs_index)
     if kind in ("turbo", "t0-2d", "oracle-data"):
         ReceiverSpec(kind, kind, reference=checkpoint, checkpoint_sha256=checkpoint_sha256,
                      ce=ce, det=det, stats=stats, stats_sha256=stats_sha256, variant=variant, iterations=iterations)
@@ -200,11 +241,12 @@ def build_receiver(kind, components, codec=None, *, checkpoint=None, device=None
         if checkpoint is not None or checkpoint_sha256 is not None:
             raise ValueError("Classical receivers do not use neural checkpoints")
         _validate_classical(ce, det, stats, stats_sha256)
-        return build_classical_receiver(components, ce, det, stats=stats, stats_sha256=stats_sha256)
+        return build_classical_receiver(components, ce, det, stats=stats, stats_sha256=stats_sha256,
+                                        k=k, microbatch=microbatch, re_chunk=re_chunk, candidate_chunk=candidate_chunk)
     if kind == "md":
         config = _validate_md(variant, det, checkpoint, checkpoint_sha256)
         source = None
-        md = MdReceiver(components, config, det=det)
+        md = MdReceiver(components, config, det=det, k=k)
         if checkpoint is not None:
             state, digest = read_checkpoint(checkpoint, device or adapter.encoder.device, adapter.layout_id,
                                             bp_contract=bp20_contract(), model_kind="md", sha256=checkpoint_sha256)
@@ -223,8 +265,10 @@ def build_receiver(kind, components, codec=None, *, checkpoint=None, device=None
             return components.receiver
         if kind in ("kbest", "ep"):
             from ..builders import build_ep_receiver, build_kbest_receiver
-            builder = build_kbest_receiver if kind == "kbest" else build_ep_receiver
-            return builder(components)
+            chunks = dict(microbatch=microbatch, re_chunk=re_chunk)
+            if kind == "kbest":
+                return build_kbest_receiver(components, k=k, **chunks)
+            return build_ep_receiver(components, l=10 if l is None else l, beta=0.9 if beta is None else beta, **chunks)
         if nrx_predictions is None:
             raise ValueError("NRX replay requires predictions")
         if isinstance(nrx_predictions, Mapping):
