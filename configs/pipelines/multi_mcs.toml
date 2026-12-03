@@ -1,0 +1,301 @@
+name = "multi_mcs"
+max_hours = 96.0
+job_max_hours = 12.0
+
+[matrix]
+mcs = [16, 22]
+topology = ["u1r4", "u2r4"]
+seed = [42, 43]
+
+[environments.main]
+python = ".conda/fm-receiver/bin/python"
+
+[environments.nrx]
+python = ".conda/nrx-reference/bin/python"
+path_prepend = [".conda/nrx-reference/lib/python3.10/site-packages/nvidia/cuda_nvcc/bin"]
+variables = { XLA_FLAGS = "--xla_gpu_cuda_data_dir={root}/.conda/nrx-reference/lib/python3.10/site-packages/nvidia/cuda_nvcc" }
+
+[[jobs]]
+name = "testset_mcs16_{topology}"
+command = ["scripts/make_dataset.py", "--testset", "{root}/configs/testsets/mcs16_{topology}_test.toml",
+           "--output", "{output}", "--device", "cuda:0"]
+resume_when = "manifest.json"
+smoke_args = ["--frames-per-point", "4", "--points",
+              "tdl-a:-1,tdl-a:5,tdl-a:11,tdl-a:13,tdl-a:15,tdl-c300:-1,tdl-c300:5,tdl-c300:15,double-tdl:11,double-tdl:13,double-tdl:15"]
+
+[[jobs]]
+name = "testset_mcs22_{topology}"
+command = ["scripts/make_dataset.py", "--testset", "{root}/configs/testsets/mcs22_{topology}_test.toml",
+           "--output", "{output}", "--device", "cuda:0"]
+resume_when = "manifest.json"
+smoke_args = ["--frames-per-point", "4", "--points",
+              "tdl-a:4,tdl-a:10,tdl-a:16,tdl-a:18,tdl-a:20,tdl-c300:4,tdl-c300:10,tdl-c300:20,double-tdl:16,double-tdl:18,double-tdl:20"]
+
+[[jobs]]
+name = "b1_gate_mcs{mcs}_{topology}_{seed}"
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/b1_mu_mcs{mcs}_{topology}.toml",
+           "--stage", "outer", "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}", "--overfit"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+
+[[jobs]]
+name = "b1_train_mcs{mcs}_{topology}_{seed}"
+deps = ["b1_gate_mcs{mcs}_{topology}_{seed}"]
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/b1_mu_mcs{mcs}_{topology}.toml",
+           "--stage", "outer", "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_args = ["--steps", "1", "--validation-frames", "4"]
+
+[[jobs]]
+name = "nrx_prepare_mcs{mcs}_{topology}"
+gpu = false
+requires = ["nrx"]
+command = ["scripts/nrx_prepare.py", "--experiment", "{root}/configs/experiments/nrx_mu_mcs{mcs}_{topology}.toml",
+           "--output", "{output}/experiment.json", "--portable"]
+
+[[jobs]]
+name = "nrx_overfit_data_mcs{mcs}_{topology}"
+command = ["scripts/make_dataset.py", "--experiment", "{root}/configs/experiments/nrx_mu_mcs{mcs}_{topology}.toml",
+           "--stage", "nrx", "--kind", "overfit", "--seed", "42", "--output", "{output}", "--device", "cuda:0"]
+resume_when = "manifest.json"
+
+[[jobs]]
+name = "oracle_mcs{mcs}_{topology}"
+deps = ["nrx_overfit_data_mcs{mcs}_{topology}"]
+command = ["scripts/check_dataset.py", "--dataset", "{job:nrx_overfit_data_mcs{mcs}_{topology}}", "--oracle",
+           "--output", "{output}", "--device", "cuda:0"]
+
+[[jobs]]
+name = "nrx_probe_mcs{mcs}_{topology}"
+deps = ["nrx_prepare_mcs{mcs}_{topology}", "oracle_mcs{mcs}_{topology}"]
+environment = "nrx"
+command = ["scripts/nrx_worker.py", "probe", "--experiment", "{job:nrx_prepare_mcs{mcs}_{topology}}/experiment.json",
+           "--dataset", "{job:nrx_overfit_data_mcs{mcs}_{topology}}", "--output", "{output}"]
+
+[[jobs]]
+name = "nrx_gate_mcs{mcs}_{topology}_{seed}"
+deps = ["nrx_prepare_mcs{mcs}_{topology}", "nrx_probe_mcs{mcs}_{topology}", "nrx_overfit_data_mcs{mcs}_{topology}"]
+environment = "nrx"
+requires = ["main"]
+command = ["scripts/nrx_worker.py", "train", "--experiment", "{job:nrx_prepare_mcs{mcs}_{topology}}/experiment.json",
+           "--dataset", "{job:nrx_overfit_data_mcs{mcs}_{topology}}", "--validation", "{job:nrx_overfit_data_mcs{mcs}_{topology}}",
+           "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}", "--overfit"]
+resume_when = "resume.json"
+resume_args = ["--resume"]
+
+[[jobs]]
+name = "nrx_validation_mcs{mcs}_{topology}"
+command = ["scripts/make_dataset.py", "--experiment", "{root}/configs/experiments/nrx_mu_mcs{mcs}_{topology}.toml",
+           "--stage", "nrx", "--kind", "validation", "--seed", "42", "--output", "{output}", "--device", "cuda:0"]
+resume_when = "manifest.json"
+smoke_args = ["--frames", "4"]
+
+[[jobs]]
+name = "nrx_train_data_mcs{mcs}_{topology}_{seed}"
+deps = ["nrx_gate_mcs{mcs}_{topology}_{seed}"]
+command = ["scripts/make_dataset.py", "--experiment", "{root}/configs/experiments/nrx_mu_mcs{mcs}_{topology}.toml",
+           "--stage", "nrx", "--kind", "train", "--seed", "{seed}", "--output", "{output}", "--device", "cuda:0"]
+resume_when = "manifest.json"
+smoke_args = ["--frames", "16"]
+
+[[jobs]]
+name = "nrx_train_mcs{mcs}_{topology}_{seed}"
+deps = ["nrx_train_data_mcs{mcs}_{topology}_{seed}", "nrx_validation_mcs{mcs}_{topology}", "nrx_prepare_mcs{mcs}_{topology}"]
+environment = "nrx"
+command = ["scripts/nrx_worker.py", "train", "--experiment", "{job:nrx_prepare_mcs{mcs}_{topology}}/experiment.json",
+           "--dataset", "{job:nrx_train_data_mcs{mcs}_{topology}_{seed}}", "--validation", "{job:nrx_validation_mcs{mcs}_{topology}}",
+           "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}"]
+resume_when = "resume.json"
+resume_args = ["--resume"]
+smoke_args = ["--steps", "1"]
+
+[[jobs]]
+name = "md_pdp_gate_mcs{mcs}_{topology}_{seed}"
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/md_pdp_mcs{mcs}_{topology}.toml",
+           "--stage", "md", "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}", "--overfit"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+
+[[jobs]]
+name = "md_pdp_train_mcs{mcs}_{topology}_{seed}"
+deps = ["md_pdp_gate_mcs{mcs}_{topology}_{seed}"]
+command = ["scripts/train.py", "--experiment", "{root}/configs/experiments/md_pdp_mcs{mcs}_{topology}.toml",
+           "--stage", "md", "--seed", "{seed}", "--output", "{output}", "--max-hours", "{job_hours}"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_args = ["--steps", "1", "--validation-frames", "4"]
+
+[[jobs]]
+name = "md_pdp_check_mcs{mcs}_{topology}_{seed}"
+gpu = false
+deps = ["md_pdp_train_mcs{mcs}_{topology}_{seed}"]
+command = ["scripts/check_md_training.py", "--md", "{job:md_pdp_train_mcs{mcs}_{topology}_{seed}}",
+           "--topology", "{topology}", "--mcs", "{mcs}", "--variant", "pdp", "--seed", "{seed}", "--output", "{output}",
+           "--report-bce-failure"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "train_check_mcs{mcs}_{topology}_{seed}"
+gpu = false
+deps = ["b1_train_mcs{mcs}_{topology}_{seed}", "nrx_train_mcs{mcs}_{topology}_{seed}"]
+command = ["scripts/check_training.py", "--b1", "{job:b1_train_mcs{mcs}_{topology}_{seed}}",
+           "--nrx", "{job:nrx_train_mcs{mcs}_{topology}_{seed}}", "--topology", "{topology}", "--mcs", "{mcs}", "--seed", "{seed}",
+           "--output", "{output}"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "nrx_predict_last_mcs{mcs}_{topology}_{seed}"
+deps = ["train_check_mcs{mcs}_{topology}_{seed}", "testset_mcs{mcs}_{topology}", "nrx_prepare_mcs{mcs}_{topology}"]
+environment = "nrx"
+command = ["scripts/nrx_worker.py", "predict", "--experiment", "{job:nrx_prepare_mcs{mcs}_{topology}}/experiment.json",
+           "--dataset", "{job:testset_mcs{mcs}_{topology}}", "--checkpoint-dir", "{job:nrx_train_mcs{mcs}_{topology}_{seed}}",
+           "--checkpoint", "last", "--output", "{output}", "--seed", "{seed}"]
+
+[[jobs]]
+# High-order QAM requires an explicit K-best list size for each MCS/topology.
+name = "eval_mcs16_u1r4_{seed}"
+deps = ["testset_mcs16_u1r4", "train_check_mcs16_u1r4_{seed}",
+        "nrx_predict_last_mcs16_u1r4_{seed}", "md_pdp_check_mcs16_u1r4_{seed}"]
+command = ["scripts/evaluate.py", "--output", "{output}", "--dataset", "{job:testset_mcs16_u1r4}", "--device", "cuda:0",
+           "--stop", "fixed", "--per-frame",
+           "--receiver", "ls-lmmse=classical:ce=ls,det=lmmse",
+           "--receiver", "ls-kbest=classical:ce=ls,det=kbest,k=16",
+           "--receiver", "robust-lmmse=classical:ce=lmmse-robust,det=lmmse",
+           "--receiver", "robust-kbest=classical:ce=lmmse-robust,det=kbest,k=16",
+           "--receiver", "stats-lmmse=classical:ce=lmmse-stats,det=lmmse,stats={root}/configs/channel_stats/tdl_a_100ns_3mps_mcs16_u1r4.npz",
+           "--receiver", "stats-kbest=classical:ce=lmmse-stats,det=kbest,k=16,stats={root}/configs/channel_stats/tdl_a_100ns_3mps_mcs16_u1r4.npz",
+           "--receiver", "genie-lmmse=classical:ce=genie,det=lmmse",
+           "--receiver", "genie-kbest=classical:ce=genie,det=kbest,k=16",
+           "--receiver", "ep=ep:l=10,beta=0.9",
+           "--receiver", "md-pdp-init=md:variant=pdp-init,det=lmmse",
+           "--receiver", "md-pdp=md:variant=pdp,det=lmmse,checkpoint={job:md_pdp_train_mcs16_u1r4_{seed}}/last.pt",
+           "--receiver", "b1=b1:checkpoint={job:b1_train_mcs16_u1r4_{seed}}/last.pt",
+           "--receiver", "nrx=nrx:predictions={job:nrx_predict_last_mcs16_u1r4_{seed}}",
+           "--column", "topology=u1r4", "--column", "mcs_index=16", "--column", "training_seed={seed}"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+
+[[jobs]]
+name = "eval_mcs16_u2r4_{seed}"
+deps = ["testset_mcs16_u2r4", "train_check_mcs16_u2r4_{seed}",
+        "nrx_predict_last_mcs16_u2r4_{seed}", "md_pdp_check_mcs16_u2r4_{seed}"]
+command = ["scripts/evaluate.py", "--output", "{output}", "--dataset", "{job:testset_mcs16_u2r4}", "--device", "cuda:0",
+           "--stop", "fixed", "--per-frame",
+           "--receiver", "ls-lmmse=classical:ce=ls,det=lmmse",
+           "--receiver", "ls-kbest=classical:ce=ls,det=kbest,k=256",
+           "--receiver", "robust-lmmse=classical:ce=lmmse-robust,det=lmmse",
+           "--receiver", "robust-kbest=classical:ce=lmmse-robust,det=kbest,k=256",
+           "--receiver", "stats-lmmse=classical:ce=lmmse-stats,det=lmmse,stats={root}/configs/channel_stats/tdl_a_100ns_3mps_mcs16_u2r4.npz",
+           "--receiver", "stats-kbest=classical:ce=lmmse-stats,det=kbest,k=256,stats={root}/configs/channel_stats/tdl_a_100ns_3mps_mcs16_u2r4.npz",
+           "--receiver", "genie-lmmse=classical:ce=genie,det=lmmse",
+           "--receiver", "genie-kbest=classical:ce=genie,det=kbest,k=256",
+           "--receiver", "ep=ep:l=10,beta=0.9",
+           "--receiver", "md-pdp-init=md:variant=pdp-init,det=lmmse",
+           "--receiver", "md-pdp=md:variant=pdp,det=lmmse,checkpoint={job:md_pdp_train_mcs16_u2r4_{seed}}/last.pt",
+           "--receiver", "b1=b1:checkpoint={job:b1_train_mcs16_u2r4_{seed}}/last.pt",
+           "--receiver", "nrx=nrx:predictions={job:nrx_predict_last_mcs16_u2r4_{seed}}",
+           "--column", "topology=u2r4", "--column", "mcs_index=16", "--column", "training_seed={seed}"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+
+[[jobs]]
+name = "eval_mcs22_u1r4_{seed}"
+deps = ["testset_mcs22_u1r4", "train_check_mcs22_u1r4_{seed}",
+        "nrx_predict_last_mcs22_u1r4_{seed}", "md_pdp_check_mcs22_u1r4_{seed}"]
+command = ["scripts/evaluate.py", "--output", "{output}", "--dataset", "{job:testset_mcs22_u1r4}", "--device", "cuda:0",
+           "--stop", "fixed", "--per-frame",
+           "--receiver", "ls-lmmse=classical:ce=ls,det=lmmse",
+           "--receiver", "ls-kbest=classical:ce=ls,det=kbest,k=64",
+           "--receiver", "robust-lmmse=classical:ce=lmmse-robust,det=lmmse",
+           "--receiver", "robust-kbest=classical:ce=lmmse-robust,det=kbest,k=64",
+           "--receiver", "stats-lmmse=classical:ce=lmmse-stats,det=lmmse,stats={root}/configs/channel_stats/tdl_a_100ns_3mps_mcs22_u1r4.npz",
+           "--receiver", "stats-kbest=classical:ce=lmmse-stats,det=kbest,k=64,stats={root}/configs/channel_stats/tdl_a_100ns_3mps_mcs22_u1r4.npz",
+           "--receiver", "genie-lmmse=classical:ce=genie,det=lmmse",
+           "--receiver", "genie-kbest=classical:ce=genie,det=kbest,k=64",
+           "--receiver", "ep=ep:l=10,beta=0.9",
+           "--receiver", "md-pdp-init=md:variant=pdp-init,det=lmmse",
+           "--receiver", "md-pdp=md:variant=pdp,det=lmmse,checkpoint={job:md_pdp_train_mcs22_u1r4_{seed}}/last.pt",
+           "--receiver", "b1=b1:checkpoint={job:b1_train_mcs22_u1r4_{seed}}/last.pt",
+           "--receiver", "nrx=nrx:predictions={job:nrx_predict_last_mcs22_u1r4_{seed}}",
+           "--column", "topology=u1r4", "--column", "mcs_index=22", "--column", "training_seed={seed}"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+
+[[jobs]]
+name = "eval_mcs22_u2r4_{seed}"
+deps = ["testset_mcs22_u2r4", "train_check_mcs22_u2r4_{seed}",
+        "nrx_predict_last_mcs22_u2r4_{seed}", "md_pdp_check_mcs22_u2r4_{seed}"]
+command = ["scripts/evaluate.py", "--output", "{output}", "--dataset", "{job:testset_mcs22_u2r4}", "--device", "cuda:0",
+           "--stop", "fixed", "--per-frame",
+           "--receiver", "ls-lmmse=classical:ce=ls,det=lmmse",
+           "--receiver", "ls-kbest=classical:ce=ls,det=kbest,k=256",
+           "--receiver", "robust-lmmse=classical:ce=lmmse-robust,det=lmmse",
+           "--receiver", "robust-kbest=classical:ce=lmmse-robust,det=kbest,k=256",
+           "--receiver", "stats-lmmse=classical:ce=lmmse-stats,det=lmmse,stats={root}/configs/channel_stats/tdl_a_100ns_3mps_mcs22_u2r4.npz",
+           "--receiver", "stats-kbest=classical:ce=lmmse-stats,det=kbest,k=256,stats={root}/configs/channel_stats/tdl_a_100ns_3mps_mcs22_u2r4.npz",
+           "--receiver", "genie-lmmse=classical:ce=genie,det=lmmse",
+           "--receiver", "genie-kbest=classical:ce=genie,det=kbest,k=256",
+           "--receiver", "ep=ep:l=10,beta=0.9",
+           "--receiver", "md-pdp-init=md:variant=pdp-init,det=lmmse",
+           "--receiver", "md-pdp=md:variant=pdp,det=lmmse,checkpoint={job:md_pdp_train_mcs22_u2r4_{seed}}/last.pt",
+           "--receiver", "b1=b1:checkpoint={job:b1_train_mcs22_u2r4_{seed}}/last.pt",
+           "--receiver", "nrx=nrx:predictions={job:nrx_predict_last_mcs22_u2r4_{seed}}",
+           "--column", "topology=u2r4", "--column", "mcs_index=22", "--column", "training_seed={seed}"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+
+[[jobs]]
+name = "eval_ep_mcs9_u1r4"
+local_only = true
+command = ["scripts/evaluate.py", "--output", "{output}", "--device", "cuda:0",
+           "--dataset", "{root}/results/runs/b_detect_formal/jobs/testset_u1r4/output",
+           "--dataset-sha256", "bd4ef42e46941d5ae5a914eda987d312f282bda5c704b00ddd5b70b68220b4b6",
+           "--stop", "fixed", "--per-frame", "--mapper-metrics", "--receiver", "ep=ep:l=10,beta=0.9",
+           "--column", "topology=u1r4", "--column", "mcs_index=9"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+smoke_args = ["--frames-per-point", "4", "--points",
+              "tdl-a:-6,tdl-a:0,tdl-a:6,tdl-a:8,tdl-a:10,tdl-c300:-6,tdl-c300:0,tdl-c300:10,double-tdl:6,double-tdl:8,double-tdl:10"]
+
+[[jobs]]
+name = "eval_ep_mcs9_u2r4"
+local_only = true
+command = ["scripts/evaluate.py", "--output", "{output}", "--device", "cuda:0",
+           "--dataset", "{root}/results/runs/b_detect_formal/jobs/testset_u2r4/output",
+           "--dataset-sha256", "be2e1d0512e4cbedef8281f3c18af3cd06a5cad7e7bfed5c9e375cef34e9e0b3",
+           "--stop", "fixed", "--per-frame", "--mapper-metrics", "--receiver", "ep=ep:l=10,beta=0.9",
+           "--column", "topology=u2r4", "--column", "mcs_index=9"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+smoke_args = ["--frames-per-point", "4", "--points",
+              "tdl-a:-6,tdl-a:0,tdl-a:6,tdl-a:8,tdl-a:10,tdl-c300:-6,tdl-c300:0,tdl-c300:10,double-tdl:6,double-tdl:8,double-tdl:10"]
+
+[[jobs]]
+name = "analyze_{topology}"
+gpu = false
+local_only = true
+deps = ["eval_mcs16_{topology}_42", "eval_mcs16_{topology}_43",
+        "eval_mcs22_{topology}_42", "eval_mcs22_{topology}_43", "eval_ep_mcs9_{topology}"]
+command = ["scripts/analyze_mcs.py", "--topology", "{topology}", "--output", "{output}",
+           "--b-run", "{root}/results/runs/b_detect_formal", "--ep-9", "{job:eval_ep_mcs9_{topology}}",
+           "--dataset-16", "{job:testset_mcs16_{topology}}",
+           "--eval-16-42", "{job:eval_mcs16_{topology}_42}", "--eval-16-43", "{job:eval_mcs16_{topology}_43}",
+           "--dataset-22", "{job:testset_mcs22_{topology}}",
+           "--eval-22-42", "{job:eval_mcs22_{topology}_42}", "--eval-22-43", "{job:eval_mcs22_{topology}_43}",
+           "--md-check", "{job:md_pdp_check_mcs16_{topology}_42}", "--md-check", "{job:md_pdp_check_mcs16_{topology}_43}",
+           "--md-check", "{job:md_pdp_check_mcs22_{topology}_42}", "--md-check", "{job:md_pdp_check_mcs22_{topology}_43}"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "report"
+gpu = false
+local_only = true
+deps = ["analyze_u1r4", "analyze_u2r4"]
+command = ["scripts/report.py", "--output", "{output}", "--wide",
+           "--analysis", "{job:analyze_u1r4}", "--analysis", "{job:analyze_u2r4}",
+           "{job:eval_mcs16_u1r4_42}", "{job:eval_mcs16_u1r4_43}",
+           "{job:eval_mcs16_u2r4_42}", "{job:eval_mcs16_u2r4_43}",
+           "{job:eval_mcs22_u1r4_42}", "{job:eval_mcs22_u1r4_43}",
+           "{job:eval_mcs22_u2r4_42}", "{job:eval_mcs22_u2r4_43}",
+           "{job:eval_ep_mcs9_u1r4}", "{job:eval_ep_mcs9_u2r4}"]

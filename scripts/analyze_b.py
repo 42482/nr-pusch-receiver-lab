@@ -68,7 +68,7 @@ def _stats_path(topology):
     return ROOT / "configs/channel_stats" / f"tdl_a_100ns_3mps_{topology}.npz"
 
 
-def _dataset_contract(dataset, testset, config, *, smoke):
+def _dataset_contract(dataset, testset, config, *, smoke, high_snrs=HIGH_SNRS):
     from fm_receiver.channels import mu_channel_identity
 
     manifest = shards.read_manifest(dataset)
@@ -78,7 +78,7 @@ def _dataset_contract(dataset, testset, config, *, smoke):
     points = [(point["channel"], point["snr_db"]) for point in manifest["points"]]
     selected = set(points)
     if smoke:
-        double_high = {snr for channel, snr in selected if channel == "double-tdl" and snr in HIGH_SNRS}
+        double_high = {snr for channel, snr in selected if channel == "double-tdl" and snr in high_snrs}
         if (not selected <= set(grid) or selected == set(grid)
                 or {channel for channel, _ in selected} != set(CHANNELS)
                 or any(sum(channel == scene for channel, _ in points) < 2 for scene in CHANNELS[:2])
@@ -97,7 +97,7 @@ def _dataset_contract(dataset, testset, config, *, smoke):
             or (actual.system, actual.dmrs, actual.tdl) != (config.system, config.dmrs, config.tdl)
             or identity["channel_model"] != mu_channel_identity(config.tdl, config.system.num_tx,
                                                                scenarios=testset.channels)):
-        raise ValueError("Dataset identity differs from the frozen B testset")
+        raise ValueError("Dataset identity differs from the frozen testset")
     index_hash = shards.read_channel_index(dataset, manifest)
     dataset_hash = shards.sha256(dataset / "manifest.json")
     grouped = defaultdict(list)
@@ -213,7 +213,7 @@ def _bounds(values):
     return np.stack((values, values), axis=-1)
 
 
-def _recovery(values, kinds, draws, draw_kinds):
+def _recovery(values, kinds, draws, draw_kinds, *, tolerance=0., return_draws=False):
     """Inputs are in B0, B1, X order, with replicates on the leading draw axis."""
     actual = compare.x10_bounds(values, kinds)
     sampled = compare.x10_bounds(draws, draw_kinds)
@@ -225,16 +225,17 @@ def _recovery(values, kinds, draws, draw_kinds):
     exact = (draw_kinds == "exact").all(axis=1)
     with np.errstate(divide="ignore", invalid="ignore"):
         ratios = 100 * ((draws[:, 0] - draws[:, 2]) / den)
-    finite = exact & np.isfinite(ratios)
+    finite = exact & np.isfinite(ratios) & (np.abs(den) > tolerance)
     fraction = float(finite.mean())
     reasons = []
     point_den = values[0] - values[1]
     if (kinds != "exact").any():
         reasons.append("point crossing censored")
-    elif point_den == 0:
-        reasons.append("point denominator is zero")
-    if denominator["ci_lo"] <= 0:
-        reasons.append("paired denominator interval is not strictly positive")
+    elif abs(point_den) <= tolerance:
+        reasons.append("point denominator is zero" if tolerance == 0 else "point denominator is near zero")
+    if denominator["ci_lo"] <= tolerance:
+        reasons.append("paired denominator interval is not strictly positive" if tolerance == 0
+                       else "paired denominator interval reaches or falls below the near-zero tolerance")
     if fraction < .99:
         reasons.append("fewer than 99% finite replicates")
     if reasons:
@@ -242,11 +243,14 @@ def _recovery(values, kinds, draws, draw_kinds):
     else:
         ratio = 100 * (values[0] - values[2]) / point_den
         lo, hi = map(float, np.percentile(ratios[finite], [2.5, 97.5]))
-    return {"recovery_pct": ratio, "recovery_pct_ci_lo": lo, "recovery_pct_ci_hi": hi,
+    result = {"recovery_pct": ratio, "recovery_pct_ci_lo": lo, "recovery_pct_ci_hi": hi,
             "na_reason": ", ".join(reasons), "finite_replicate_fraction": fraction,
             "joint_exact_fraction": float(exact.mean()), "zero_denominator_fraction": float((exact & (den == 0)).mean()),
             **{f"{name}_{key}": result[key] for name, result in (("numerator", numerator), ("denominator", denominator))
                for key in ("delta", "delta_lo", "delta_hi", "ci_lo", "ci_hi")}}
+    if return_draws:
+        return result, np.where(finite & (not reasons), ratios, np.nan)
+    return result
 
 
 def _counts(run, sampled, points, ue):

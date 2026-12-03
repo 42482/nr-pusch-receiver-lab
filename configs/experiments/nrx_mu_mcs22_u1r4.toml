@@ -47,8 +47,7 @@ max_hours = 12.0
 [training.stages.nrx.data]
 channels = ["tdl-a"]
 channel_weights = [1.0]
-# 待标定后写定
-snr_db = [5.0, 21.0]
+snr_db = [2.0, 18.0]
 train_seed_base = 1000000
 seed_stride = 1000000
 validation_seed_base = 50000000

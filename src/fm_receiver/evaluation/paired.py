@@ -402,10 +402,13 @@ def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, 
 def evaluate(directory, specs, output, root, *, device=None, points=None, resume=False, columns=None,
              stop=None, min_frames=None, target_block_errors=None, digest=None, on_result=None,
              artifact_root=None, per_frame=False, frames_per_point=None, dataset_references=(),
-             profile_detectors=False, mapper_metrics=False):
+             dataset_sha256_expected=None, profile_detectors=False, mapper_metrics=False):
     """Evaluate one dataset, optionally saving per-frame results for point-wise restart."""
     directory = Path(directory)
     output = output_path(output, directory)
+    dataset_sha256 = shards.sha256(directory / "manifest.json")
+    if dataset_sha256_expected is not None and dataset_sha256 != dataset_sha256_expected:
+        raise ValueError(f"Dataset manifest SHA256 differs from the expected digest: {directory}")
     metadata = shards.read_manifest(directory)
     multi_user = metadata["schema_version"] == shards.MU_SCHEMA
     layout = {key: metadata[key] for key in shards.MU_LAYOUT_FIELDS} if multi_user else {}
@@ -415,7 +418,6 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
     new_mcs = multi_user and mcs_index != 9
     if (profile_detectors or mapper_metrics) and not multi_user:
         raise ValueError("Detector profiling and Mapper metrics require a v2 link")
-    dataset_sha256 = shards.sha256(directory / "manifest.json")
     for path in dataset_references:
         reference = shards.read_json(path)
         if (reference.get("status") != "completed" or reference.get("dataset_sha256") != dataset_sha256
