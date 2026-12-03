@@ -180,6 +180,11 @@ def encoder_from_transmitter(transmitter):
     return transmitter._tb_encoder
 
 
+def tb_ldpc_pcm(tb_decoder):
+    """Parity-check matrix after the TB decoder's LDPC pruning."""
+    return tb_decoder._decoder.pcm
+
+
 def demap_layers(components, llr):
     return components.receiver.receiver._layer_demapper(llr)
 

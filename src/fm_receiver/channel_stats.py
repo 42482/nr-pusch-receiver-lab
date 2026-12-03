@@ -14,11 +14,16 @@ ROBUST_DELAY_BINS = 64
 ROBUST_MAX_DELAY_S = 4.6875e-6
 
 
-def robust_covariances(resource_grid):
+def robust_frequency_covariance(resource_grid):
+    """Frequency prior from a uniformly weighted, discrete delay profile."""
     delays = np.arange(ROBUST_DELAY_BINS) * (ROBUST_MAX_DELAY_S / ROBUST_DELAY_BINS)
     carriers = np.arange(resource_grid.fft_size) * resource_grid.subcarrier_spacing
     differences = carriers[:, None] - carriers
-    rf = np.exp(-2j * np.pi * differences[..., None] * delays).mean(axis=-1)
+    return np.exp(-2j * np.pi * differences[..., None] * delays).mean(axis=-1)
+
+
+def robust_covariances(resource_grid):
+    rf = robust_frequency_covariance(resource_grid)
     symbols = resource_grid.num_ofdm_symbols
     return rf.astype(np.complex64), np.ones((symbols, symbols), dtype=np.complex64)
 
