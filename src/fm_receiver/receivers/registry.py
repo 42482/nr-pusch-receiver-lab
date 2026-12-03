@@ -30,7 +30,7 @@ RECEIVER_REFERENCES = {"b0": None, "kbest": None, "ep": None, "b1": "checkpoint"
 
 def _validate_turbo(variant, iterations):
     if variant not in VARIANTS or type(iterations) is not int or iterations != ITERATIONS:
-        raise ValueError("Turbo receivers require variant=t1/t2/t3/genie-t1 and iterations=4")
+        raise ValueError(f"Turbo receivers require variant={'/'.join(VARIANTS)} and iterations={ITERATIONS}")
 
 
 def _validate_classical(ce, det, stats, stats_sha256):

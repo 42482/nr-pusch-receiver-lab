@@ -13,7 +13,9 @@ from .detect import MapperPICDetector
 from .soft_bp import SoftBPDecoder
 from .symbols import mapper_llr_to_symbols
 
-VARIANTS = ("t1", "t2", "t3", "genie-t1")
+PILOT_2D_VARIANTS = ("t2-2d", "t3-2d")
+DATA_AIDED_VARIANTS = ("t2", "t3", *PILOT_2D_VARIANTS)
+VARIANTS = ("t1", "t2", "t3", "genie-t1", *PILOT_2D_VARIANTS)
 ITERATIONS = 4
 
 
@@ -53,16 +55,32 @@ class SoftLMMSEReceiver:
         return self._decode(llr, h, error, diagnostics)
 
 
+class PilotOnly2DReceiver(SoftLMMSEReceiver):
+    def __init__(self, components):
+        super().__init__(components)
+        self.estimator = DataAidedChannelEstimator(self.adapter)
+
+    @torch.inference_mode()
+    def __call__(self, observation):
+        no = self._noise(observation)
+        h, error, diagnostics = self.estimator(observation, pilot_only=True)
+        return self._decode_linear(observation.y, no, h, error, diagnostics, neutral_prior=True)
+
+
 class TurboReceiver(SoftLMMSEReceiver):
     def __init__(self, components, variant, iterations=ITERATIONS):
         if variant not in VARIANTS or type(iterations) is not int or iterations != ITERATIONS:
             raise ValueError("Turbo requires a supported variant and iterations=4")
         super().__init__(components)
         self.variant, self.iterations = variant, iterations
-        ce = "genie" if variant == "genie-t1" else "lmmse-robust"
-        self.first = build_classical_receiver(components, ce, "lmmse")
-        self.estimator = DataAidedChannelEstimator(self.adapter) if variant in ("t2", "t3") else None
-        self.pic = MapperPICDetector(components) if variant in ("t1", "t3", "genie-t1") else None
+        if variant in PILOT_2D_VARIANTS:
+            self.first = PilotOnly2DReceiver(components)
+            self.estimator = self.first.estimator
+        else:
+            ce = "genie" if variant == "genie-t1" else "lmmse-robust"
+            self.first = build_classical_receiver(components, ce, "lmmse")
+            self.estimator = DataAidedChannelEstimator(self.adapter) if variant in DATA_AIDED_VARIANTS else None
+        self.pic = MapperPICDetector(components) if variant in ("t1", "t3", "genie-t1", "t3-2d") else None
 
     @torch.inference_mode()
     def __call__(self, observation):
@@ -78,7 +96,9 @@ class TurboReceiver(SoftLMMSEReceiver):
 
     def _iterate(self, observation, first):
         y, no = observation.y, self._noise(observation)
-        rounds = [self._decode(first.llr, first.h_hat, first.err_var, hard_result=(first.tb_hat, first.tb_crc))]
+        if not isinstance(first, SoftReceiverResult):
+            first = self._decode(first.llr, first.h_hat, first.err_var, hard_result=(first.tb_hat, first.tb_crc))
+        rounds = [first]
         for _ in range(1, self.iterations):
             previous = rounds[-1]
             h, error, diagnostics = previous.h_hat, previous.err_var, {}
@@ -92,15 +112,3 @@ class TurboReceiver(SoftLMMSEReceiver):
                 result = self._decode(llr, h, error, diagnostics)
             rounds.append(result)
         return tuple(rounds)
-
-
-class PilotOnly2DReceiver(SoftLMMSEReceiver):
-    def __init__(self, components):
-        super().__init__(components)
-        self.estimator = DataAidedChannelEstimator(self.adapter)
-
-    @torch.inference_mode()
-    def __call__(self, observation):
-        no = self._noise(observation)
-        h, error, diagnostics = self.estimator(observation, pilot_only=True)
-        return self._decode_linear(observation.y, no, h, error, diagnostics, neutral_prior=True)

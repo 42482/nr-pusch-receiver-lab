@@ -13,6 +13,7 @@ from fm_receiver.evaluation import compare, paired
 from fm_receiver.evaluation.artifacts import write_csv
 from fm_receiver.evaluation.metrics import ue_labels
 from fm_receiver.paths import output_path
+from fm_receiver.turbo.receiver import DATA_AIDED_VARIANTS, PILOT_2D_VARIANTS, VARIANTS
 
 TOPOLOGIES = ("u1r4", "u2r4")
 SEEDS = (42, 43)
@@ -21,7 +22,6 @@ SNRS = tuple(i / 2 for i in range(-12, 21))
 HIGH_SNRS = SNRS[-9:]
 BOOTSTRAP_SEED = 20261205
 REPLICATES = 2000
-VARIANTS = ("t1", "t2", "t3", "genie-t1")
 ROBUST, GENIE = "robust-lmmse", "genie-lmmse"
 BASELINES = ("b0", ROBUST, GENIE)
 B_ARMS = {"b1": "b1", "md-pdp": "md-pdp", "b-robust-lmmse": ROBUST}
@@ -30,12 +30,14 @@ GROUPS = {
     "t1": tuple(f"{arm}@{i}" for arm in ("t1", "genie-t1") for i in range(1, 5)),
     "t2": tuple(f"t2@{i}" for i in range(1, 5)),
     "t3": tuple(f"t3@{i}" for i in range(1, 5)),
+    "2d": tuple(f"{arm}@{i}" for arm in PILOT_2D_VARIANTS for i in range(1, 5)),
 }
 COMPARISONS = {
     "estimator": (("t0-2d", ROBUST), ("t2@2", "t0-2d"), ("t3@2", "t2@2")),
     "iterations": tuple((f"{arm}@{i}", f"{arm}@1") for arm in VARIANTS for i in range(2, 5)),
     "final": (("t3@4", "t2@4"), ("t3@4", "t1@4"), ("t3@4", "oracle-data"),
-              ("t3@4", "b1"), ("genie-t1@4", GENIE)),
+              ("t3@4", "b1"), ("genie-t1@4", GENIE), ("t2-2d@4", "b1")),
+    "initialization": (("t2-2d@4", "t2@4"), ("t3-2d@4", "t3@4")),
 }
 DA_FIELDS = ("effective_data_re", "nonfinite", "nonfinite_data_re", "factorization_failed",
              "factorization_failures", "loading_retries", "diagonal_loading", "fallback_used", "posterior_out_of_bounds")
@@ -78,7 +80,7 @@ def _prefix_digests(dataset, metadata, entries, point, frames, rule):
 
 def load_runs(dataset, topology, evaluations, historical, *, smoke):
     if topology not in TOPOLOGIES or set(evaluations) != GROUPS.keys() or set(historical) != set(SEEDS):
-        raise ValueError("Expected four C groups and B seed 42 and 43 for one supported topology")
+        raise ValueError(f"Expected C groups {', '.join(GROUPS)} and B seeds 42 and 43 for one supported topology")
     metadata = shards.read_manifest(dataset)
     dataset_hash = shards.sha256(Path(dataset) / "manifest.json")
     layout = {key: metadata[key] for key in shards.MU_LAYOUT_FIELDS}
@@ -172,8 +174,9 @@ def _replay_differences(c_runs, b_runs, b_names):
     base = c_runs["base"]
     pairs = [(base, arm, run, b_names[seed] if arm == "b0" else arm, seed)
              for seed, run in b_runs.items() for arm in BASELINES]
-    pairs.extend((c_runs["t1" if variant == "genie-t1" else variant], f"{variant}@1", base,
-                  GENIE if variant == "genie-t1" else ROBUST, None) for variant in VARIANTS)
+    references = {"genie-t1@1": GENIE, **{f"{variant}@1": "t0-2d" for variant in PILOT_2D_VARIANTS}}
+    pairs.extend((c_runs[group], arm, base, references.get(arm, ROBUST), None)
+                 for group, arms in GROUPS.items() for arm in arms if arm.endswith("@1"))
     for left, arm, right, reference, seed in pairs:
         for point, ids in base.ids.items():
             for field in paired._FRAME_FIELDS:
@@ -296,7 +299,8 @@ def round_tables(evaluations, c_runs, sampled, c_names, labels):
                 previous = f"{variant}@{iteration - 1}" if iteration > 1 else None
                 error = flags[f"{name}/tb_error"]
                 crc = flags[f"{name}/crc_ok"]
-                da = name in ("t0-2d", "oracle-data") or (variant in ("t2", "t3") and previous)
+                da = (name in ("t0-2d", "oracle-data") or variant in PILOT_2D_VARIANTS
+                      or (variant in DATA_AIDED_VARIANTS and previous is not None))
                 fields = SATURATION + (DA_FIELDS if da else ())
                 values = {field: diag[f"{name}/{field}"] for field in fields}
                 reference = {}
@@ -424,16 +428,31 @@ def self_test():
     points = [(c, s) for c in CHANNELS for s in (6., 10.)]
     ids = {p: np.arange(16 * i, 16 * i + 16) for i, p in enumerate(points)}
     names = [name for group in GROUPS.values() for name in group] + list(B_ARMS)
-    views = dict.fromkeys(SEEDS, (names, list(range(len(names)))))
+    views = {seed: (names, list(range(len(names)))) for seed in SEEDS}
+    views[43][1][names.index("b1")] = len(names)
     labels = [{"ue": None}, {"ue": 0}, {"ue": 1}]
-    errors = {p: np.zeros((len(names), 16, 2), dtype=bool) for p in points}
+    errors = {p: np.zeros((len(names) + 1, 16, 2), dtype=bool) for p in points}
+    counts_at_six = {"t2@4": 4, "t3@4": 8, "t2-2d@4": 2, "t3-2d@4": 3, "b1": 6}
     for p in points:
         errors[p][names.index(ROBUST), :8 if p[1] == 6 else 4] = True
         errors[p][names.index("t2@2"), :4] = True
+        if p[1] == 6:
+            for arm, count in counts_at_six.items():
+                errors[p][names.index(arm), :count] = True
+            errors[p][-1, :8] = True  # B1 for seed 43
     tables, sampled = summarize(ids, errors, views, labels, 100)
-    rows = tables["platform_recovery"]
-    row = next(row for row in rows if row["receiver"] == "t2@2" and row["seed"] == 42 and row["ue"] is None)
-    np.testing.assert_allclose(row["recovered_fraction"], 1 / 3)
+    recovery = {(row["seed"], row["receiver"]): row["recovered_fraction"]
+                for row in tables["platform_recovery"] if row["ue"] is None}
+    deltas = {(row["seed"], row["channel"], row["metric"], row["a"], row["b"]): row["delta"]
+              for row in tables["paired_differences"] if row["ue"] is None}
+    for seed in SEEDS:
+        np.testing.assert_allclose([recovery[seed, arm] for arm in ("t2@2", "t2-2d@4", "t3-2d@4")],
+                                   [1 / 3, 5 / 6, 3 / 4])
+        counts = counts_at_six if seed == 42 else counts_at_six | {"b1": 8}
+        for a, b in (("t2-2d@4", "t2@4"), ("t3-2d@4", "t3@4"), ("t2-2d@4", "b1")):
+            np.testing.assert_allclose(deltas[seed, "double-tdl", "bler", a, b], (counts[a] - counts[b]) / 32)
+            for channel in CHANNELS[:2]:
+                np.testing.assert_allclose(deltas[seed, channel, "x10", a, b], 6.4 * (1 / counts[b] - 1 / counts[a]))
     np.testing.assert_array_equal(sampled[points[0]][:, names.index(ROBUST), 0],
                                   sampled[points[0]][:, names.index(ROBUST), 1])
     assert not np.array_equal(sampled[points[0]], sampled[points[2]])
@@ -458,7 +477,7 @@ def main():
     evaluations = {group: getattr(args, f"eval_{group}") for group in GROUPS}
     historical = {seed: getattr(args, f"b_{seed}") for seed in SEEDS}
     if any(value is None for value in (args.topology, args.dataset, args.output, *evaluations.values(), *historical.values())):
-        parser.error("Analysis requires a topology, dataset, output, four C evaluation groups and both B evaluations")
+        parser.error(f"Analysis requires a topology, dataset, output, C groups {', '.join(GROUPS)} and both B evaluations")
     try:
         analyze(args.dataset, args.topology, evaluations, historical, args.output, smoke=args.smoke)
     except (ValueError, OSError) as exc:

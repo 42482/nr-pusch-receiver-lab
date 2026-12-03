@@ -68,25 +68,42 @@ smoke_args = ["--frames-per-point", "4", "--points",
               "tdl-a:-6,tdl-a:4,tdl-a:10,tdl-c300:-6,tdl-c300:4,tdl-c300:10,double-tdl:6,double-tdl:8,double-tdl:10"]
 
 [[jobs]]
+name = "eval_{topology}_2d"
+local_only = true
+command = ["scripts/evaluate.py", "--output", "{output}", "--device", "cuda:0",
+           "--dataset", "{root}/results/runs/b_detect_formal/jobs/testset_{topology}/output",
+           "--dataset-reference", "{root}/results/runs/b_detect_formal/jobs/eval_{topology}_42/output/manifest.json",
+           "--dataset-reference", "{root}/results/runs/b_detect_formal/jobs/eval_{topology}_43/output/manifest.json",
+           "--stop", "fixed", "--per-frame", "--column", "topology={topology}",
+           "--receiver", "t2-2d=turbo:variant=t2-2d,iterations=4",
+           "--receiver", "t3-2d=turbo:variant=t3-2d,iterations=4"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+smoke_args = ["--frames-per-point", "4", "--points",
+              "tdl-a:-6,tdl-a:4,tdl-a:10,tdl-c300:-6,tdl-c300:4,tdl-c300:10,double-tdl:6,double-tdl:8,double-tdl:10"]
+
+[[jobs]]
 name = "analyze_{topology}"
 gpu = false
 local_only = true
-deps = ["eval_{topology}_base", "eval_{topology}_t1", "eval_{topology}_t2", "eval_{topology}_t3"]
+deps = ["eval_{topology}_base", "eval_{topology}_t1", "eval_{topology}_t2", "eval_{topology}_t3", "eval_{topology}_2d"]
 command = ["scripts/analyze_c.py", "--topology", "{topology}", "--output", "{output}",
            "--dataset", "{root}/results/runs/b_detect_formal/jobs/testset_{topology}/output",
            "--b-42", "{root}/results/runs/b_detect_formal/jobs/eval_{topology}_42/output",
            "--b-43", "{root}/results/runs/b_detect_formal/jobs/eval_{topology}_43/output",
            "--eval-base", "{job:eval_{topology}_base}", "--eval-t1", "{job:eval_{topology}_t1}",
-           "--eval-t2", "{job:eval_{topology}_t2}", "--eval-t3", "{job:eval_{topology}_t3}"]
+           "--eval-t2", "{job:eval_{topology}_t2}", "--eval-t3", "{job:eval_{topology}_t3}",
+           "--eval-2d", "{job:eval_{topology}_2d}"]
 smoke_args = ["--smoke"]
 
 [[jobs]]
 name = "report"
 gpu = false
 local_only = true
-deps = ["analyze_u1r4", "analyze_u2r4", "eval_u1r4_base", "eval_u1r4_t1", "eval_u1r4_t2", "eval_u1r4_t3",
-        "eval_u2r4_base", "eval_u2r4_t1", "eval_u2r4_t2", "eval_u2r4_t3"]
+deps = ["analyze_u1r4", "analyze_u2r4",
+        "eval_u1r4_base", "eval_u1r4_t1", "eval_u1r4_t2", "eval_u1r4_t3", "eval_u1r4_2d",
+        "eval_u2r4_base", "eval_u2r4_t1", "eval_u2r4_t2", "eval_u2r4_t3", "eval_u2r4_2d"]
 command = ["scripts/report.py", "--output", "{output}", "--wide",
            "--analysis", "{job:analyze_u1r4}", "--analysis", "{job:analyze_u2r4}",
-           "{job:eval_u1r4_base}", "{job:eval_u1r4_t1}", "{job:eval_u1r4_t2}", "{job:eval_u1r4_t3}",
-           "{job:eval_u2r4_base}", "{job:eval_u2r4_t1}", "{job:eval_u2r4_t2}", "{job:eval_u2r4_t3}"]
+           "{job:eval_u1r4_base}", "{job:eval_u1r4_t1}", "{job:eval_u1r4_t2}", "{job:eval_u1r4_t3}", "{job:eval_u1r4_2d}",
+           "{job:eval_u2r4_base}", "{job:eval_u2r4_t1}", "{job:eval_u2r4_t2}", "{job:eval_u2r4_t3}", "{job:eval_u2r4_2d}"]

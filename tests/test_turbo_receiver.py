@@ -20,7 +20,7 @@ from fm_receiver.jobs.graph import load_pipeline
 from fm_receiver.receivers.registry import build_receiver, parse_receiver
 from fm_receiver.turbo import oracle
 from fm_receiver.turbo.da_ce import DataAidedChannelEstimator
-from fm_receiver.turbo.receiver import PilotOnly2DReceiver, TurboReceiver
+from fm_receiver.turbo.receiver import PILOT_2D_VARIANTS, PilotOnly2DReceiver, TurboReceiver
 from fm_receiver.turbo.symbols import mapper_llr_to_symbols
 from scripts import analyze_c
 
@@ -47,13 +47,14 @@ class TurboReceiverTests(unittest.TestCase):
     static_fixture = fixtures.TurboComponentsTests.static_fixture
 
     @torch.inference_mode()
-    def test_first_round_matches_historical_paths(self):
+    def test_first_round_matches_baselines(self):
         for users, components in self.links.items():
             obs, _, _, _, h = self.static_fixture(users)
             y = obs.y + 1.4 * fixtures.noise_sample(obs.y.shape, 815, obs.y.dtype)
             obs = replace(obs, y=y, no=torch.tensor([1.8, 2.3]))
             robust = build_classical_receiver(components, "lmmse-robust", "lmmse")(obs)
             genie = build_classical_receiver(components, "genie", "lmmse").infer_genie(obs, h)
+            pilot_only = build_receiver("t0-2d", components)(obs)
             for variant in TURBO:
                 with self.subTest(users=users, variant=variant):
                     receiver = build_receiver("turbo", components, variant=variant, iterations=4)
@@ -66,10 +67,17 @@ class TurboReceiverTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "Only genie"):
                             receiver.infer_genie(obs, h)
                         result = receiver(obs)
-                        expected = robust
+                        expected = pilot_only if variant in PILOT_2D_VARIANTS else robust
                     self.assertEqual(len(result), 4)
-                    for field in ("tb_hat", "tb_crc", "llr", "h_hat", "err_var"):
-                        self.assertTrue(torch.equal(getattr(result[0], field), getattr(expected, field)), field)
+                    fields = ("tb_hat", "tb_crc", "llr", "h_hat", "err_var")
+                    expected_rounds = (expected,)
+                    if variant in PILOT_2D_VARIANTS:
+                        fields += ("app", "extrinsic")
+                        standard = TurboReceiver(components, variant.removesuffix("-2d"))
+                        expected_rounds = (expected, *standard._iterate(obs, expected)[1:])
+                    for actual, reference in zip(result, expected_rounds):
+                        for field in fields:
+                            self.assertTrue(torch.equal(getattr(actual, field), getattr(reference, field)), field)
                     for round_result in result:
                         self.assertEqual(round_result.app.shape, (2, users, 1248))
                     if variant == "t1" and users == 1:
@@ -172,7 +180,7 @@ class TurboReceiverTests(unittest.TestCase):
             data = root / "testset"
             manifest = datasets.make_testset(testset, config, data, "cpu", ROOT)
             plain, mixed = root / "plain", root / "mixed"
-            specs = [ROBUST, TURBO["t1"]]
+            specs = [ROBUST, TURBO["t1"], *(TURBO[variant] for variant in PILOT_2D_VARIANTS)]
             with patch.object(shards, "read_channel_shard", side_effect=AssertionError("unexpected CSI")), \
                     patch.object(oracle, "rebuild_oracle_grid", side_effect=AssertionError("unexpected oracle grid")):
                 paired.evaluate(data, specs, plain, ROOT, device="cpu", stop="fixed", per_frame=True, frames_per_point=4)
@@ -201,12 +209,28 @@ class TurboReceiverTests(unittest.TestCase):
                 np.testing.assert_array_equal(arrays[1][key], ordinary_array)
             for field in paired._FRAME_FIELDS:
                 np.testing.assert_array_equal(arrays[1][f"genie-t1@1/{field}"], arrays[1][f"genie-lmmse/{field}"])
+                for variant in PILOT_2D_VARIANTS:
+                    np.testing.assert_array_equal(arrays[1][f"{variant}@1/{field}"], arrays[1][f"t0-2d/{field}"])
             diag = paired.read_round_diagnostics(mixed, privileged["per_frame"][0], arrays[1]["frame_ids"], 2)
             np.testing.assert_array_equal(diag["t1@2/wrong_to_right"],
                                           arrays[1]["t1@1/tb_error"] & ~arrays[1]["t1@2/tb_error"])
-            self.assertEqual(diag["oracle-data/reference_checked"].sum(), 2)
-            for arm in ("oracle-data", "t0-2d"):
+            for arm in ("oracle-data", "t0-2d", *analyze_c.GROUPS["2d"]):
+                self.assertEqual(diag[f"{arm}/reference_checked"].sum(), 2)
                 self.assertLess(diag[f"{arm}/reference_relative_error"].max(), 1e-3)
+            for variant in PILOT_2D_VARIANTS:
+                for field in analyze_c.SATURATION + analyze_c.DA_FIELDS:
+                    np.testing.assert_array_equal(diag[f"{variant}@1/{field}"], diag[f"t0-2d/{field}"])
+            run = analyze_c.compare.load_mu_evaluation(mixed, invariant_receivers=privileged["receivers"])
+            sampled = analyze_c.compare.bootstrap_counts({0: run.ids}, {0: run.errors}, 8, seed=1)[0]
+            rounds, adjacent = analyze_c.round_tables({"mixed": mixed}, {"mixed": run}, sampled, run.names,
+                                                      analyze_c.ue_labels(run.layout["ue_table"]))
+            for variant in PILOT_2D_VARIANTS:
+                first = next(row for row in rounds if row["receiver"] == f"{variant}@1" and row["ue"] is None)
+                self.assertEqual(first["effective_data_re_fraction"], 0.)
+                self.assertEqual(first["reference_checks"], 2)
+                self.assertEqual([(row["receiver"], row["previous"]) for row in adjacent
+                                  if row["receiver"].startswith(f"{variant}@") and row["ue"] is None],
+                                 [(f"{variant}@{i}", f"{variant}@{i - 1}") for i in range(2, 5)])
             full_digest, prefix_digest = analyze_c._prefix_digests(data, manifest, manifest["shards"],
                                                                   ("tdl-a", 6.), 4, "shard")
             self.assertNotEqual(full_digest, prefix_digest)
@@ -231,6 +255,8 @@ class TurboReceiverTests(unittest.TestCase):
         b_names = {42: "ls-lmmse", 43: "ls-lmmse"}
         b_runs = {seed: run((b0, "robust-lmmse", "genie-lmmse")) for seed, b0 in b_names.items()}
         b_runs[42].invariant_flags[point]["ls-lmmse/bit_errors"][1, 0] = 4
+        for variant in PILOT_2D_VARIANTS:
+            c_runs["2d"].invariant_flags[point][f"{variant}@1/crc_ok"][0, 0] = True
         CACHE.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=CACHE) as temporary:
             root = Path(temporary)
@@ -240,20 +266,27 @@ class TurboReceiverTests(unittest.TestCase):
                 shards.write_json(directory / "manifest.json", {})
             output = root / "analysis"
             with patch.object(analyze_c, "load_runs", return_value=(c_runs, b_runs, b_names, "dataset")):
-                with self.assertRaisesRegex(ValueError, "Replay differs in 1 frame/UE/field comparisons"):
+                with self.assertRaisesRegex(ValueError, "Replay differs in 3 frame/UE/field comparisons"):
                     analyze_c.analyze(root / "data", "u1r4", c_paths, b_paths, output)
             self.assertEqual(shards.read_json(output / "manifest.json")["status"], "failed")
-            self.assertIn("42,double-tdl,8.0,b0,ls-lmmse,11,0,bit_errors,1,4",
-                          (output / "replay_differences.csv").read_text())
+            differences = (output / "replay_differences.csv").read_text()
+            self.assertIn("42,double-tdl,8.0,b0,ls-lmmse,11,0,bit_errors,1,4", differences)
+            for variant in PILOT_2D_VARIANTS:
+                self.assertIn(f",double-tdl,8.0,{variant}@1,t0-2d,10,0,crc_ok,1,0", differences)
             self.assertFalse((output / "README.md").exists())
 
     def test_pipeline_and_analysis_self_test(self):
         plan = load_pipeline(ROOT / "configs/pipelines/c_turbo.toml")
-        self.assertEqual(len(plan.jobs), 11)
+        self.assertEqual(len(plan.jobs), 13)
         for topology in analyze_c.TOPOLOGIES:
+            analysis = f"analyze_{topology}"
+            args, *_ = plan.render(analysis, ROOT, ROOT / "unused")
+            self.assertEqual(plan.dependencies[analysis], {f"eval_{topology}_{group}" for group in analyze_c.GROUPS})
             for group, arms in analyze_c.GROUPS.items():
                 name = f"eval_{topology}_{group}"
                 self.assertTrue(plan.jobs[name].gpu and plan.jobs[name].local_only)
+                self.assertTrue(args[args.index(f"--eval-{group}") + 1].endswith(f"/jobs/{name}/output"))
+                self.assertIn(name, plan.references["report"])
                 formal, *_ = plan.render(name, ROOT, ROOT / "unused")
                 smoke, *_ = plan.render(name, ROOT, ROOT / "unused", smoke=True)
                 self.assertEqual(formal[formal.index("--stop") + 1], "fixed")
@@ -265,7 +298,6 @@ class TurboReceiverTests(unittest.TestCase):
                 self.assertEqual(smoke[smoke.index("--frames-per-point") + 1], "4")
                 for channel in analyze_c.CHANNELS:
                     self.assertIn(channel, smoke[smoke.index("--points") + 1])
-            self.assertEqual(len(plan.jobs[f"analyze_{topology}"].deps), 4)
         for bad in ("x=turbo:variant=t2", "x=turbo:variant=t2,iterations=1", "x=turbo:variant=genie,iterations=4",
                     "x=oracle-data:variant=t2"):
             with self.assertRaises(ValueError):
