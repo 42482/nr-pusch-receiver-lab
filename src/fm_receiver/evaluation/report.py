@@ -198,7 +198,8 @@ def build_report(directories, output, *, wide=False, analyses=()):
                 or topology in copies or not (directory / "README.md").is_file()):
             raise ValueError(f"Invalid topology analysis: {directory}")
         copies[topology] = directory
-        lines.append(f"- [{topology} paired analysis and MD training checks](analysis/{topology}/README.md)")
+        label = "paired analysis and MD training checks" if manifest.get("kind") != "c_turbo_analysis" else "turbo receiver analysis"
+        lines.append(f"- [{topology} {label}](analysis/{topology}/README.md)")
     if wide:
         lines.extend(["", "The plots show overall curves. The combined CSV includes counts and intervals for every UE.", ""])
     for directory, dataset_name, rows, layout in (() if wide else evaluations):

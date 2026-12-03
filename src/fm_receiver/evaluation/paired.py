@@ -49,8 +49,14 @@ def _digest_update(digest, y, bits):
     digest.update(bits.astype(np.float32).tobytes())
 
 
+def _observation_digest_update(digest, layout_id, *arrays):
+    for array in arrays:
+        digest.update(array.tobytes())
+    digest.update(layout_id.encode("utf-8"))
+
+
 def _point_batches(directory, entries, manifest, replay_sources, components, all_ids, shard_digest,
-                   *, perfect_csi=False):
+                   *, perfect_csi=False, frame_limit=None):
     parts, remaining = [], BATCH_SIZE
     layout, layout_id = manifest["layout"], manifest["layout_id"]
     multi_user = layout.get("layout_version") == 2
@@ -58,6 +64,12 @@ def _point_batches(directory, entries, manifest, replay_sources, components, all
         obs, truth = shards.read_shard(directory, manifest, entry, with_labels=True)
         ids, y, no, tb = obs["frame_ids"], obs["y"], obs["no"], truth["tb_bits"]
         csi = shards.read_channel_shard(directory, manifest, entry, obs) if perfect_csi else None
+        if frame_limit is not None:
+            limit = min(len(ids), frame_limit)
+            frame_limit -= limit
+            ids, y, no, tb = (array[:limit] for array in (ids, y, no, tb))
+            if csi is not None:
+                csi = csi[:limit]
         if not all_ids.isdisjoint(ids.tolist()):
             raise ValueError("Repeated frame IDs across shards")
         all_ids.update(ids.tolist())
@@ -67,7 +79,7 @@ def _point_batches(directory, entries, manifest, replay_sources, components, all
         for name, (path, predictions) in replay_sources.items():
             pred = predictions[entry["observations"]]
             file = shards.verify_file(path, pred["predictions"], pred["sha256"])
-            llr = shards.predictions(file, ids, layout, layout_id)["llr"]
+            llr = shards.predictions(file, obs["frame_ids"], layout, layout_id)["llr"][:len(ids)]
             replay = (dict(frame_ids=ids, y=y, llr=llr, layout_id=layout_id, layout=layout, no=no)
                       if multi_user else (ids, y, llr, layout_id))
             replays[name] = build_receiver("nrx", components, nrx_predictions=replay)
@@ -81,7 +93,7 @@ def _point_batches(directory, entries, manifest, replay_sources, components, all
                 bits = torch.from_numpy(tb[part]).to(encoder.device, dtype=torch.float32)
                 if not np.array_equal(encoder(bits).cpu().numpy(), truth["mapper_bits"][part]):
                     raise ValueError(f"TB and Mapper labels differ in configured UE order: {entry['labels']}")
-            last_noise_batch = (stop + (BATCH_SIZE - 1 if stop == len(ids) else 0)) // BATCH_SIZE
+            last_noise_batch = (stop + (BATCH_SIZE - 1 if stop == entry["frames"] else 0)) // BATCH_SIZE
             noise = entry.get("noise_batches", ())[start // BATCH_SIZE:last_noise_batch]
             parts.append((entry, (ids[part], y[part], no[part], tb[part]), replays, noise,
                           csi[part] if perfect_csi else None))
@@ -90,6 +102,8 @@ def _point_batches(directory, entries, manifest, replay_sources, components, all
             if remaining == 0:
                 yield parts
                 parts, remaining = [], BATCH_SIZE
+        if frame_limit == 0:
+            break
     if parts:
         yield parts
 
@@ -219,8 +233,9 @@ def read_per_frame(output, entry, rows, tb_size, *, ue_table=None):
     return arrays
 
 
-def _record_channel_read(reads, entry, ids):
-    record = entry["csi"]
+def _record_privileged_read(reads, entry, ids, source):
+    record = (entry["csi"] if source == "channel_reads" else
+              {"path": entry["labels"], "sha256": entry["label_sha256"]})
     part = reads.setdefault(record["path"], {"path": record["path"], "sha256": record["sha256"],
                             "observation_sha256": entry["observation_sha256"],
                             "first_frame_id": int(ids[0]), "frames": 0})
@@ -228,7 +243,19 @@ def _record_channel_read(reads, entry, ids):
     part["frames"] += len(ids)
 
 
-def _resume_per_frame(output, manifest, selected, names, *, channel_source=None):
+def read_round_diagnostics(output, entry, ids, users):
+    record = entry.get("round_diagnostics")
+    if not isinstance(record, dict) or not all(isinstance(record.get(key), str) for key in ("path", "sha256")):
+        raise ValueError("Missing round diagnostics index")
+    path = shards.verify_file(output, record["path"], record["sha256"])
+    arrays = shards.load_npz(path)
+    if (not np.array_equal(arrays.pop("frame_ids", None), ids) or not arrays
+            or any(array.shape != (len(ids), users) for array in arrays.values())):
+        raise ValueError(f"Invalid round diagnostics in {path}")
+    return arrays
+
+
+def _resume_per_frame(output, manifest, selected, names, *, dataset_source, privileged, round_diagnostics):
     ue_table = mu_layout(manifest).get("ue_table")
     entries = manifest.get("per_frame")
     if not isinstance(entries, list):
@@ -244,43 +271,48 @@ def _resume_per_frame(output, manifest, selected, names, *, channel_source=None)
             if point in committed:
                 rows_by_point[point].append(row)
     rows, all_ids = [], set()
-    channel_reads = []
+    access = {source: [] for source in privileged}
     for point, entry in zip(selected, entries):
         point_rows = rows_by_point[point]
         overall = point_rows if ue_table is None else [row for row in point_rows if row.get("ue") is None]
         if [row["receiver"] for row in overall] != list(names):
             raise ValueError(f"Missing or unexpected metric rows for completed point {point}")
         arrays = read_per_frame(output, entry, point_rows, manifest["tb_size"], ue_table=ue_table)
+        if round_diagnostics:
+            read_round_diagnostics(output, entry, arrays["frame_ids"], len(ue_table))
         ids = arrays["frame_ids"].tolist()
         if not all_ids.isdisjoint(ids):
             raise ValueError("Repeated frame IDs across completed points")
         all_ids.update(ids)
         rows.extend(point_rows)
-        if channel_source is not None:
-            directory, dataset, grouped = channel_source
-            reads = {}
+        if privileged:
+            directory, dataset, grouped = dataset_source
+            reads = {source: {} for source in privileged}
             start = 0
             for shard in grouped[point]:
                 if start == len(ids):
                     break
-                obs, _ = shards.read_shard(directory, dataset, shard)
-                shards.read_channel_shard(directory, dataset, shard, obs)
+                obs, _ = shards.read_shard(directory, dataset, shard, with_labels="oracle_data_reads" in privileged)
+                if "channel_reads" in privileged:
+                    shards.read_channel_shard(directory, dataset, shard, obs)
                 consumed = obs["frame_ids"][:len(ids) - start]
                 end = start + len(consumed)
                 if not np.array_equal(consumed, arrays["frame_ids"][start:end]):
-                    raise ValueError("Committed evaluation frame IDs differ from the channel shard")
-                _record_channel_read(reads, shard, consumed)
+                    raise ValueError("Committed evaluation frame IDs differ from the dataset shard")
+                for source, records in reads.items():
+                    _record_privileged_read(records, shard, consumed, source)
                 start = end
             if start != len(ids):
-                raise ValueError("Committed evaluation frames exceed channel shard coverage")
-            channel_reads.append({"channel": point[0], "snr_db": point[1], "shards": list(reads.values())})
-    if channel_source is not None and manifest.get("channel_reads") != channel_reads:
-        raise ValueError("Evaluation restart channel reads differ from committed points")
-    return entries, rows, all_ids, channel_reads
+                raise ValueError("Committed evaluation frames exceed dataset shard coverage")
+            for source, records in reads.items():
+                access[source].append({"channel": point[0], "snr_db": point[1], "shards": list(records.values())})
+    if any(manifest.get(source) != reads for source, reads in access.items()):
+        raise ValueError("Evaluation restart privileged reads differ from committed points")
+    return entries, rows, all_ids, access
 
 
 def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, observation_digest, on_result,
-                    frame_arrays, multi_user=False, *, genie_names=(), channel_reads=None):
+                    frame_arrays, multi_user=False, *, specs, adapter, access, diagnostic_arrays):
     counts = {name: ErrorCounts() for name in names}
     total = 0
     for parts in batches:
@@ -289,28 +321,50 @@ def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, 
             np.concatenate(values) for values in zip(*arrays)]
         if rule.digest == "batch":
             _digest_update(digest, y, tb)
-        for array in (ids, y, no, tb):
-            observation_digest.update(array.tobytes())
-        observation_digest.update(layout_id.encode("utf-8"))
+        _observation_digest_update(observation_digest, layout_id, ids, y, no, tb)
         batch = ObservationBatch(torch.from_numpy(ids), torch.from_numpy(y).to(device),
                                  torch.from_numpy(no).to(device)[:, None, None], layout_id)
         target = torch.from_numpy(tb).to(device)
         if frame_arrays is not None:
             frame_arrays["frame_ids"].append(ids)
-        if genie_names:
+        if "channel_reads" in access:
             csi_parts = [part[4] for part in parts]
             csi = csi_parts[0] if len(csi_parts) == 1 else np.concatenate(csi_parts)
             csi = torch.from_numpy(csi).to(device)
-        for name, receiver in receivers.items():
-            result = receiver.infer_genie(batch, csi) if name in genie_names else receiver(batch)
-            counts[name].update(target, result, track_ues=multi_user)
-            if frame_arrays is not None:
-                _record_frames(frame_arrays, name, target, result, multi_user)
+        if "oracle_data_reads" in access:
+            from ..turbo.oracle import rebuild_oracle_grid
+            tx_grid = rebuild_oracle_grid(adapter, target)
+        if diagnostic_arrays is not None:
+            diagnostic_arrays["frame_ids"].append(ids)
+        for spec in specs:
+            if spec.kind == "nrx":
+                continue
+            receiver = receivers[spec.name]
+            if spec.perfect_csi:
+                result = receiver.infer_genie(batch, csi)
+            elif spec.kind == "oracle-data":
+                result = receiver.infer_oracle_data(batch, tx_grid)
+            else:
+                result = receiver(batch)
+            previous = None
+            for name, round_result in zip(spec.logical_names, result if spec.iterations else (result,), strict=True):
+                counts[name].update(target, round_result, track_ues=multi_user)
+                if frame_arrays is not None:
+                    _record_frames(frame_arrays, name, target, round_result, multi_user)
+                if diagnostic_arrays is not None and spec.kind in ("turbo", "t0-2d", "oracle-data"):
+                    wrong = (target != round_result.tb_hat).any(dim=-1)
+                    diagnostics = round_result.diagnostics
+                    if previous is not None:
+                        diagnostics = diagnostics | {"wrong_to_right": previous & ~wrong,
+                                                     "right_to_wrong": ~previous & wrong}
+                    for field, values in diagnostics.items():
+                        diagnostic_arrays[f"{name}/{field}"].append(values.cpu().numpy())
+                    previous = wrong
         start = 0
         for entry, (part_ids, _, _, _), replays, noise, _ in parts:
             end = start + len(part_ids)
-            if channel_reads is not None:
-                _record_channel_read(channel_reads, entry, part_ids)
+            for source, reads in access.items():
+                _record_privileged_read(reads, entry, part_ids, source)
             if replays:
                 part = slice(start, end)
                 observation = batch if len(parts) == 1 else ObservationBatch(
@@ -336,7 +390,7 @@ def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, 
 @torch.inference_mode()
 def evaluate(directory, specs, output, root, *, device=None, points=None, resume=False, columns=None,
              stop=None, min_frames=None, target_block_errors=None, digest=None, on_result=None,
-             artifact_root=None, per_frame=False):
+             artifact_root=None, per_frame=False, frames_per_point=None, dataset_references=()):
     """Evaluate one dataset, optionally saving per-frame results for point-wise restart."""
     directory = Path(directory)
     output = output_path(output, directory)
@@ -345,6 +399,11 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
     layout = {key: metadata[key] for key in shards.MU_LAYOUT_FIELDS} if multi_user else {}
     ue_table = layout.get("ue_table")
     dataset_sha256 = shards.sha256(directory / "manifest.json")
+    for path in dataset_references:
+        reference = shards.read_json(path)
+        if (reference.get("status") != "completed" or reference.get("dataset_sha256") != dataset_sha256
+                or reference.get("identity", {}).get("dataset_sha256") != dataset_sha256):
+            raise ValueError(f"Dataset manifest SHA256 differs from the completed evaluation {path}")
     overrides = {key: value for key, value in dict(stop=stop, min_frames=min_frames,
                  target_block_errors=target_block_errors, digest=digest).items() if value is not None}
     rule = parse_evaluation(metadata.get("testset", {}).get("evaluation", {}), **overrides)
@@ -357,10 +416,25 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
     elif any(channel is None or snr is None for channel, snr in grouped):
         raise ValueError("Test shards require channel and SNR at every point")
     selected = select_points(grouped, points)
+    point_frames = {point: sum(entry["frames"] for entry in grouped[point]) for point in selected}
+    if frames_per_point is not None:
+        if (type(frames_per_point) is not int or not 0 < frames_per_point <= min(point_frames.values())
+                or rule.stop != "fixed" or not per_frame):
+            raise ValueError("A frame limit requires fixed per-frame evaluation and enough frames at every point")
+        point_frames = dict.fromkeys(selected, frames_per_point)
     specs = [parse_receiver(spec) if isinstance(spec, str) else spec for spec in specs]
-    if not specs or len({spec.name for spec in specs}) != len(specs):
+    logical_names = [name for spec in specs for name in spec.logical_names]
+    if (not specs or len({spec.name for spec in specs}) != len(specs)
+            or len(set(logical_names)) != len(logical_names)):
         raise ValueError("Provide at least one receiver with a unique name")
-    genie_names = {spec.name for spec in specs if spec.perfect_csi}
+    genie_names = [name for spec in specs if spec.perfect_csi for name in spec.logical_names]
+    oracle_names = [spec.name for spec in specs if spec.kind == "oracle-data"]
+    round_diagnostics = any(spec.kind in ("turbo", "t0-2d", "oracle-data") for spec in specs)
+    privileged = {}
+    if genie_names:
+        privileged["channel_reads"] = {"source": "channel_shards", "arms": genie_names}
+    if oracle_names:
+        privileged["oracle_data_reads"] = {"source": "label_tb_reconstructed_tx_grid", "arms": oracle_names}
     columns = dict(columns or {})
     reserved = {"receiver", "kind", "channel", "snr_db", "input_sha256", "observation_sha256", *ErrorCounts().to_dict(),
                 *wilson95(0, 1)}
@@ -373,7 +447,7 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
     for spec in specs:
         check_receiver_layout(spec.kind, layout.get("layout_version", 1),
                               num_tx=layout.get("num_tx", 1), num_rx_ant=layout.get("num_rx_ant", 1))
-        record = records[spec.name] = {"kind": spec.kind, "reference": spec.reference}
+        record = {"kind": spec.kind, "reference": spec.reference}
         key = RECEIVER_REFERENCES[spec.kind]
         if key is not None and (spec.kind != "md" or spec.reference is not None):
             predictions = spec.kind == "nrx"
@@ -395,6 +469,13 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
                 if spec.stats_sha256 is not None and spec.stats_sha256 != actual:
                     raise ValueError(f"Channel statistics SHA256 mismatch: {path}")
                 record.update(stats=str(path), stats_sha256=actual)
+        if spec.iterations:
+            record.update(variant=spec.variant, iterations=spec.iterations, trajectory=spec.name,
+                          perfect_csi=spec.perfect_csi)
+            for step, name in enumerate(spec.logical_names, 1):
+                records[name] = record | {"iteration": step}
+        else:
+            records[spec.name] = record
 
     config = link_from_dataset(metadata["system_config"])
     device = resolve_device(device or config.runtime.device)
@@ -402,16 +483,21 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
     hashes = provenance["file_hashes"]
     identity = {"dataset_sha256": dataset_sha256, "device": device, "batch_size": BATCH_SIZE,
                 "receivers": {name: {key: record[key] for key in (
-                    "kind", "sha256", "ce", "det", "stats_sha256", "perfect_csi", "variant") if key in record}
+                    "kind", "sha256", "ce", "det", "stats_sha256", "perfect_csi", "variant",
+                    "iterations", "iteration", "trajectory") if key in record}
                               for name, record in records.items()},
                 "receiver_order": list(records), "evaluation": asdict(rule), "columns": columns,
                 "points": [list(point) for point in selected], "source_hashes": hashes, **layout}
     csi_identity = {}
-    if any(spec.kind == "classical" for spec in specs):
+    if genie_names or any(spec.kind == "classical" for spec in specs):
         csi_identity["perfect_csi"] = bool(genie_names)
     if genie_names:
         csi_identity["channel_index_sha256"] = shards.read_channel_index(directory, metadata)
     identity.update(csi_identity)
+    if privileged:
+        identity["privileged_access"] = privileged
+    if frames_per_point is not None:
+        identity["frames_per_point"] = frames_per_point
     if per_frame:
         identity["per_frame"] = True
     output.mkdir(parents=True, exist_ok=resume)
@@ -421,11 +507,12 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
         previous = previous_manifest["identity"] if previous_manifest is not None else {}
         if previous and {k: v for k, v in previous.items() if k != "checkpoint_provenance"} != identity:
             raise ValueError("Evaluation restart requires identical inputs/source/checkpoints")
-        entries, rows, all_ids, channel_reads = [], [], set(), []
+        entries, rows, all_ids = [], [], set()
+        access = {source: [] for source in privileged}
         if per_frame and previous_manifest is not None:
-            entries, rows, all_ids, channel_reads = _resume_per_frame(
-                output, previous_manifest, selected, records,
-                channel_source=(directory, metadata, grouped) if genie_names else None)
+            entries, rows, all_ids, access = _resume_per_frame(
+                output, previous_manifest, selected, records, dataset_source=(directory, metadata, grouped),
+                privileged=privileged, round_diagnostics=round_diagnostics)
         seed_all(config.runtime.seed, device, config.runtime.cpu_threads)
         components = build_pusch(config, device)
         layout_id = metadata["layout_id"]
@@ -435,15 +522,22 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
             _check_layout(directory, metadata, components.adapter)
         receivers = {}
         for spec in specs:
-            record = records[spec.name]
+            record = records[spec.logical_names[0]]
             if spec.kind == "classical":
                 receivers[spec.name] = build_receiver(spec.kind, components, ce=spec.ce, det=spec.det,
                                                       stats=record.get("stats"), stats_sha256=record.get("stats_sha256"))
+            elif spec.kind == "turbo":
+                receivers[spec.name] = build_receiver(spec.kind, components, variant=spec.variant,
+                                                      iterations=spec.iterations)
             elif spec.kind != "nrx":
                 receivers[spec.name] = build_receiver(spec.kind, components, checkpoint=sources.get(spec.name),
                                                       checkpoint_sha256=record.get("sha256"), device=device, hashes=hashes,
                                                       **({"variant": spec.variant, "det": spec.det}
                                                          if spec.kind == "md" else {}))
+            if frames_per_point is not None and spec.kind in ("t0-2d", "oracle-data", "turbo"):
+                estimator = receivers[spec.name].estimator
+                if estimator is not None:
+                    estimator.check_reference = True
         checkpoint_provenance = {name: receiver.checkpoint_provenance
                                  for name, receiver in receivers.items() if name in sources}
         if previous.get("checkpoint_provenance", checkpoint_provenance) != checkpoint_provenance:
@@ -452,30 +546,34 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
         manifest = {"status": "running", "kind": "paired_evaluation", "identity": identity,
                     "dataset_name": directory.resolve().name,
                     "dataset_sha256": identity["dataset_sha256"], "receivers": records, "evaluation": asdict(rule),
-                    "points": [{"channel": channel, "snr_db": snr,
-                                "frames": sum(entry["frames"] for entry in grouped[channel, snr])}
-                               for channel, snr in selected],
+                    "points": [{"channel": channel, "snr_db": snr, "frames": frames}
+                               for (channel, snr), frames in point_frames.items()],
                     "tb_size": metadata["layout"]["tb_size"], "provenance": provenance,
                     "paired_observations": True, "restarted_from_beginning": resume, **layout, **csi_identity}
-        if genie_names:
-            manifest["channel_reads"] = channel_reads
-        if multi_user and (rule.stop == "adaptive" or metadata.get("diagnostic") or metadata.get("formal") is False):
+        if privileged:
+            manifest.update(privileged_access=privileged, **access)
+        if multi_user and (frames_per_point is not None or rule.stop == "adaptive"
+                           or metadata.get("diagnostic") or metadata.get("formal") is False):
             manifest.update(diagnostic=True, formal=False)
         if per_frame:
             manifest["per_frame"] = entries
             manifest["restarted_from_beginning"] = resume and not entries
+        elif round_diagnostics:
+            manifest["round_diagnostics"] = []
         shards.write_json(manifest_path, manifest)
         try:
             for index, (channel, snr) in enumerate(selected[len(entries):], start=len(entries)):
                 input_digest, observation_digest = hashlib.sha256(), hashlib.sha256()
                 batches = _point_batches(directory, grouped[channel, snr], metadata, replay_sources, components,
                                          all_ids, input_digest if rule.digest == "shard" else None,
-                                         perfect_csi=bool(genie_names))
+                                         perfect_csi=bool(genie_names), frame_limit=frames_per_point)
                 frame_arrays = defaultdict(list) if per_frame else None
-                reads = {} if genie_names else None
+                diagnostic_arrays = defaultdict(list) if round_diagnostics else None
+                reads = {source: {} for source in privileged}
                 counts = _evaluate_point(batches, device, layout_id, records, receivers, rule,
                                          input_digest, observation_digest, on_result, frame_arrays, multi_user,
-                                         genie_names=genie_names, channel_reads=reads)
+                                         specs=specs, adapter=components.adapter, access=reads,
+                                         diagnostic_arrays=diagnostic_arrays)
                 point_rows = [{"receiver": name, "kind": records[name]["kind"], "channel": channel,
                                "snr_db": snr, "input_sha256": input_digest.hexdigest(),
                                "observation_sha256": observation_digest.hexdigest(), **row, **columns}
@@ -494,10 +592,19 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
                     if multi_user:
                         entry.update(input_sha256=input_digest.hexdigest(),
                                      observation_sha256=observation_digest.hexdigest())
+                if round_diagnostics:
+                    relative = f"round_diagnostics/{index:06d}.npz"
+                    diagnostics = {key: np.concatenate(parts) for key, parts in diagnostic_arrays.items()}
+                    shards.save_npz(output / relative, **diagnostics)
+                    record = {"path": relative, "sha256": shards.sha256(output / relative)}
+                    if per_frame:
+                        entry["round_diagnostics"] = record
+                    else:
+                        manifest["round_diagnostics"].append(record | {"channel": channel, "snr_db": snr})
                 rows.extend(point_rows)
                 shards.write_json(output / "metrics.json", rows)
-                if genie_names:
-                    channel_reads.append({"channel": channel, "snr_db": snr, "shards": list(reads.values())})
+                for source, records_read in reads.items():
+                    access[source].append({"channel": channel, "snr_db": snr, "shards": list(records_read.values())})
                 if per_frame:
                     # Publishing the index commits the point. A crash before this can leave an uncommitted
                     # file or metric rows, which the next attempt overwrites.

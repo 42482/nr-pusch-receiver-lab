@@ -61,13 +61,13 @@ class SoftBPDecoder(torch.nn.Module):
         self.register_buffer("channel_template", channel)
 
     @torch.inference_mode()
-    def decode_soft(self, mapper_llr):
+    def decode_soft(self, mapper_llr, *, hard_result=None):
         """Return TB, CRC, APP, extrinsic LLRs, and per-frame/UE saturation rates."""
         if (mapper_llr.ndim != 3 or mapper_llr.shape[1:] != (self.num_ues, self.num_bits)
                 or not mapper_llr.is_floating_point() or mapper_llr.device != self.perm.device):
             raise ValueError(f"Expected real Mapper LLR [B,{self.num_ues},{self.num_bits}] on the decoder device")
         mapper_llr = mapper_llr.float()
-        tb_hat, crc_ok = self.tb_decoder(mapper_llr)
+        tb_hat, crc_ok = self.tb_decoder(mapper_llr) if hard_result is None else hard_result
 
         cb_llr = (mapper_llr * self.scramble_sign).index_select(-1, self.perm_inv).unsqueeze(-2)
         channel = self.channel_template.expand(*cb_llr.shape[:-1], -1).index_copy(-1, self.sent, cb_llr)

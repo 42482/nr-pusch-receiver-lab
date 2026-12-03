@@ -16,6 +16,7 @@ from ..training.checkpoint import checkpoint_model_config, checkpoint_source_cha
 from ..training.stages import STAGES
 from .neural import NeuralReceiver, NeuralReceiverNetwork
 from .nrx import NrxReplayReceiver
+from ..turbo.receiver import ITERATIONS, VARIANTS
 
 
 _NEURAL_STAGES = {"b1": "outer", "b2": "joint", "decoder": "decoder"}
@@ -23,7 +24,13 @@ _LAYOUT_SUPPORT = {
     kind: (f"{kind}/G-ECCT", "G-ECCT supports the 1T1R v1 layout only.") for kind in ("b2", "decoder")
 }
 RECEIVER_REFERENCES = {"b0": None, "kbest": None, "ep": None, "b1": "checkpoint", "b2": "checkpoint",
-                       "decoder": "checkpoint", "nrx": "predictions", "classical": None, "md": "checkpoint"}
+                       "decoder": "checkpoint", "nrx": "predictions", "classical": None, "md": "checkpoint",
+                       "turbo": None, "t0-2d": None, "oracle-data": None}
+
+
+def _validate_turbo(variant, iterations):
+    if variant not in VARIANTS or type(iterations) is not int or iterations != ITERATIONS:
+        raise ValueError("Turbo receivers require variant=t1/t2/t3/genie-t1 and iterations=4")
 
 
 def _validate_classical(ce, det, stats, stats_sha256):
@@ -65,8 +72,11 @@ class ReceiverSpec:
     stats: str | Path | None = None
     stats_sha256: str | None = None
     variant: str | None = None
+    iterations: int | None = None
 
     def __post_init__(self):
+        if self.kind != "turbo" and self.iterations is not None:
+            raise ValueError("Iterations require kind=turbo")
         if self.kind == "classical":
             if self.reference is not None or self.checkpoint_sha256 is not None or self.variant is not None:
                 raise ValueError("Classical receivers take ce, det and optional statistics options")
@@ -75,12 +85,26 @@ class ReceiverSpec:
             if any(option is not None for option in (self.ce, self.stats, self.stats_sha256)):
                 raise ValueError("MD receivers take variant, det and optional checkpoint options")
             _validate_md(self.variant, self.det, self.reference, self.checkpoint_sha256)
+        elif self.kind == "turbo":
+            if any(option is not None for option in (self.reference, self.checkpoint_sha256, self.ce, self.det,
+                                                      self.stats, self.stats_sha256)):
+                raise ValueError("Turbo receivers take variant and iterations")
+            _validate_turbo(self.variant, self.iterations)
+        elif self.kind in ("t0-2d", "oracle-data") and (self.reference is not None or self.checkpoint_sha256 is not None):
+            raise ValueError(f"Receiver {self.kind} uses no checkpoint")
         elif any(option is not None for option in (self.ce, self.det, self.stats, self.stats_sha256, self.variant)):
-            raise ValueError("CE, detector, statistics and variant options require kind=classical or kind=md")
+            raise ValueError("CE, detector, statistics and variant options require classical, MD or turbo receivers")
 
     @property
     def perfect_csi(self):
-        return self.kind == "classical" and self.ce == "genie"
+        return (self.kind == "classical" and self.ce == "genie") or (
+            self.kind == "turbo" and self.variant == "genie-t1")
+
+    @property
+    def logical_names(self):
+        if self.iterations is None:
+            return (self.name,)
+        return tuple(f"{self.name}@{step}" for step in range(1, self.iterations + 1))
 
 
 def parse_receiver(value):
@@ -88,9 +112,10 @@ def parse_receiver(value):
     kind, separator, options = description.partition(":")
     if not sep or not name or not re.fullmatch(r"[\w.-]+", name) or kind not in RECEIVER_REFERENCES:
         raise ValueError(f"Expected receiver NAME=KIND[:key=value,...]: {value}")
-    if kind in ("classical", "md"):
-        allowed = (("ce", "det", "stats", "stats_sha256") if kind == "classical" else
-                   ("variant", "det", "checkpoint", "checkpoint_sha256"))
+    if kind in ("classical", "md", "turbo"):
+        allowed = {"classical": ("ce", "det", "stats", "stats_sha256"),
+                   "md": ("variant", "det", "checkpoint", "checkpoint_sha256"),
+                   "turbo": ("variant", "iterations")}[kind]
         parsed = {}
         for item in options.split(","):
             key, equals, option = item.partition("=")
@@ -99,6 +124,10 @@ def parse_receiver(value):
             parsed[key] = option
         if "checkpoint" in parsed:
             parsed["reference"] = parsed.pop("checkpoint")
+        if "iterations" in parsed:
+            if parsed["iterations"] != str(ITERATIONS):
+                raise ValueError("Turbo receivers require iterations=4")
+            parsed["iterations"] = ITERATIONS
         return ReceiverSpec(name, kind, **parsed)
     key = RECEIVER_REFERENCES[kind]
     option, equals, reference = options.partition("=")
@@ -120,7 +149,7 @@ def check_receiver_layout(kind, layout_version, *, num_tx=1, num_rx_ant=1):
         require_md_layout(layout_version, num_tx, num_rx_ant)
     if kind in _LAYOUT_SUPPORT:
         require_legacy_layout(layout_version, *_LAYOUT_SUPPORT[kind])
-    if kind in ("kbest", "ep", "classical") and layout_version != 2:
+    if kind in ("kbest", "ep", "classical", "turbo", "t0-2d", "oracle-data") and layout_version != 2:
         raise ValueError(f"Receiver {kind} requires layout_version=2")
 
 
@@ -151,10 +180,21 @@ def load_networks(checkpoint_path, components, codec, device, *, hashes=None, sh
 
 def build_receiver(kind, components, codec=None, *, checkpoint=None, device=None,
                    nrx_predictions=None, hashes=None, checkpoint_sha256=None,
-                   ce=None, det=None, stats=None, stats_sha256=None, variant=None):
+                   ce=None, det=None, stats=None, stats_sha256=None, variant=None, iterations=None):
     """Use frame_ids, y, llr and layout_id as NRX replay arguments, plus layout and no for v2."""
     adapter = components.adapter
     check_receiver_layout(kind, adapter.layout_version, num_tx=adapter.num_tx, num_rx_ant=adapter.num_rx_ant)
+    if kind in ("turbo", "t0-2d", "oracle-data"):
+        ReceiverSpec(kind, kind, reference=checkpoint, checkpoint_sha256=checkpoint_sha256,
+                     ce=ce, det=det, stats=stats, stats_sha256=stats_sha256, variant=variant, iterations=iterations)
+        if kind == "turbo":
+            from ..turbo.receiver import TurboReceiver
+            return TurboReceiver(components, variant, iterations)
+        if kind == "t0-2d":
+            from ..turbo.receiver import PilotOnly2DReceiver
+            return PilotOnly2DReceiver(components)
+        from ..turbo.oracle import OracleDataReceiver
+        return OracleDataReceiver(components)
     if kind == "classical":
         from ..builders import build_classical_receiver
         if checkpoint is not None or checkpoint_sha256 is not None:

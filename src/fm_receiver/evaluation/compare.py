@@ -141,7 +141,8 @@ class MuEvaluation:
     invariant_flags: dict
 
 
-def _load_mu_evaluation(directory, invariant_receivers):
+def load_mu_evaluation(directory, *, invariant_receivers=()):
+    """Validate one paired evaluation and retain detailed flags for the requested receivers."""
     from .paired import mu_layout, read_per_frame, validate_mu_point
     from ..data.shards import read_json
 
@@ -203,7 +204,8 @@ def load_mu_evaluations(evaluations, *, invariant_receivers=()):
     """Read paired v2 evaluations and verify seed-independent receiver results when requested."""
     if not evaluations:
         raise ValueError("Provide at least one v2 evaluation")
-    runs = {key: _load_mu_evaluation(directory, invariant_receivers) for key, directory in evaluations.items()}
+    runs = {key: load_mu_evaluation(directory, invariant_receivers=invariant_receivers)
+            for key, directory in evaluations.items()}
     reference = next(iter(runs.values()))
     for key, run in runs.items():
         if (run.layout != reference.layout or run.points != reference.points

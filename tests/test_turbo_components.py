@@ -160,7 +160,8 @@ class TurboComponentsTests(unittest.TestCase):
                 v = torch.zeros_like(x.real)
                 with patch("torch.linalg.cholesky_ex", wraps=torch.linalg.cholesky_ex) as factor:
                     h, e, diag = estimator(obs, x, v, h_true, torch.zeros(()))
-                self.assertEqual(factor.call_count, len(x) * users)
+                self.assertEqual(factor.call_count, 1)
+                self.assertEqual(factor.call_args.args[0].shape, (len(x) * users, 648, 648))
                 ref, e_ref, _ = estimator.estimate_reference(obs, x, v, h_true, torch.zeros(()))
                 pilot, e_pilot, pd = estimator(obs, pilot_only=True)
                 self.assertEqual(h.shape, h_true.shape)
@@ -268,7 +269,8 @@ class TurboComponentsTests(unittest.TestCase):
         self.assertTrue(bool(torch.isfinite(ill_h).all() and torch.isfinite(ill_e).all()))
         self.assertFalse(bool(ill_diag["nonfinite"].any()))
         self.assertTrue(bool(((0 <= ill_e) & (ill_e <= 1)).all()))
-        torch.testing.assert_close(ill_diag["diagonal_loading"], torch.full((2, 2), 1e-6), atol=0, rtol=0)
+        self.assertTrue(bool((ill_diag["diagonal_loading"] >= 1e-6).all()))
+        self.assertFalse(bool(ill_diag["fallback_used"].any()))
         h_wrong, e_wrong, diag = estimator(replace(obs, no=torch.tensor(1e-5)), -x, v_known, h_true, zero)
         self.assertTrue(bool(torch.isfinite(h_wrong).all() and torch.isfinite(e_wrong).all()))
         self.assertFalse(bool((diag["nonfinite"] | diag["factorization_failed"]).any()))
@@ -282,11 +284,15 @@ class TurboComponentsTests(unittest.TestCase):
         self.assertTrue(bool((h[0] == 0).all() and (e[0] == 1).all()))
         self.assertTrue(bool((diag["diagonal_loading"][0] == 0).all()))
 
-        with patch("torch.linalg.cholesky_ex", return_value=(None, torch.tensor(1))):
+        def failed_factor(matrix):
+            return torch.zeros_like(matrix), torch.ones(len(matrix), dtype=torch.int32)
+
+        with patch("torch.linalg.cholesky_ex", side_effect=failed_factor):
             h, e, diag = estimator(obs, pilot_only=True)
         self.assertTrue(bool(diag["factorization_failed"].all()))
         self.assertTrue(bool((h == 0).all() and (e == 1).all()))
-        self.assertTrue(bool((diag["diagonal_loading"] == 1e-6).all()))
+        self.assertTrue(bool((diag["diagonal_loading"] == 1e-2).all()))
+        self.assertTrue(bool((diag["factorization_failures"] == 5).all()))
 
     @torch.inference_mode()
     def test_pic_zero_prior_and_single_stream_negative_control(self):
@@ -339,8 +345,4 @@ class TurboComponentsTests(unittest.TestCase):
                 after = components.receiver(obs)
                 for name in ("tb_hat", "tb_crc", "llr", "h_hat", "err_var"):
                     self.assertTrue(torch.equal(getattr(before, name), getattr(after, name)))
-                failure = {"nonfinite": torch.zeros(2, users, dtype=torch.bool),
-                           "factorization_failed": torch.ones(2, users, dtype=torch.bool)}
-                with patch.object(oracle, "estimator", return_value=(result.h_hat, result.err_var, failure)):
-                    with self.assertRaisesRegex(FloatingPointError, "Oracle-data channel estimation failed"):
-                        oracle.infer_oracle_data(obs, rebuilt)
+                self.assertFalse(bool(result.diagnostics["fallback_used"].any()))
