@@ -256,7 +256,10 @@ def _readme(tables, *, smoke):
 
 
 def analyze(archive_root, evaluations, checks, output, *, smoke=False):
-    output = output_path(output, archive_root, *evaluations.values(), *checks.values())
+    # Only the two frozen runs under the archive root are read; checking the whole root would
+    # reject any output placed under results/runs.
+    archive_runs = (archive_root / "b_detect_formal", archive_root / "multi_mcs_formal")
+    output = output_path(output, *archive_runs, *evaluations.values(), *checks.values())
     if (set(evaluations) != {(mcs, seed, arm) for mcs in MCS_VALUES for seed in SEEDS for arm in SELECTIONS}
             or set(checks) != {(mcs, seed) for mcs in MCS_VALUES for seed in SEEDS}):
         raise ValueError("Provide checks and evaluations for every MCS, seed and checkpoint")
