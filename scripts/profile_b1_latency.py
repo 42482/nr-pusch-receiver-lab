@@ -59,6 +59,25 @@ def profile(network, observation, *, warmup=20, batches=50):
     }
 
 
+def profile_checkpoint(experiment, checkpoint, digest, device, snr_db, *, warmup=20, batches=50):
+    if experiment.receiver.kind != "b1" or experiment.link.system.layout_version != 2:
+        raise ValueError("Latency profiling requires a B1 v2 experiment")
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    runtime = experiment.link.runtime
+    seed_all(runtime.seed, device, runtime.cpu_threads)
+    model = E2EModel(experiment.link, device, runtime.seed)
+    receiver = build_receiver("b1", model.components, checkpoint=checkpoint, device=device, checkpoint_sha256=digest)
+    if receiver.network.outer.config != experiment.model.outer:
+        raise ValueError("Checkpoint model configuration differs from the experiment")
+    with torch.inference_mode():
+        observation = model.generate(16, "awgn", snr_db).observation
+        result = profile(receiver.network, observation, warmup=warmup, batches=batches)
+    return result | {"status": "completed", "kind": "b1_latency", "label": experiment.label,
+                     "layout_id": observation.layout_id, "checkpoint_sha256": digest,
+                     "channel": "awgn", "snr_db": snr_db, "tf32": False}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--experiment", type=Path, required=True)
@@ -70,29 +89,13 @@ def main():
     args = parser.parse_args()
     try:
         experiment, _ = load_experiment(args.experiment)
-        if experiment.receiver.kind != "b1" or experiment.link.system.layout_version != 2:
-            raise ValueError("Latency profiling requires a B1 v2 experiment")
         root = Path(__file__).resolve().parents[1]
         checkpoint, digest = resolve_artifact(args.checkpoint, args.artifact_root or root)
         output = output_path(args.output, checkpoint.parent, args.experiment)
         device = resolve_device(args.device)
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
-        runtime = experiment.link.runtime
-        seed_all(runtime.seed, device, runtime.cpu_threads)
-        model = E2EModel(experiment.link, device, runtime.seed)
-        receiver = build_receiver("b1", model.components, checkpoint=checkpoint, device=device,
-                                  checkpoint_sha256=digest)
-        if receiver.network.outer.config != experiment.model.outer:
-            raise ValueError("Checkpoint model configuration differs from the experiment")
-        with torch.inference_mode():
-            observation = model.generate(16, "awgn", args.snr_db).observation
-            result = profile(receiver.network, observation)
+        result = profile_checkpoint(experiment, checkpoint, digest, device, args.snr_db)
         with shards.empty_output(output):
-            shards.write_json(output / "manifest.json", result | {
-                "status": "completed", "kind": "b1_latency", "label": experiment.label,
-                "layout_id": observation.layout_id, "checkpoint_sha256": digest,
-                "channel": "awgn", "snr_db": args.snr_db, "tf32": False})
+            shards.write_json(output / "manifest.json", result)
     except (OSError, ValueError, RuntimeError) as exc:
         parser.error(str(exc))
 

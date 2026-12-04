@@ -176,13 +176,15 @@ def testset_coordinates(testset):
 
 
 @torch.inference_mode()
-def make_testset(testset, config, output, device, root, *, points=None, diagnostic=False):
+def make_testset(testset, config, output, device, root, *, points=None, diagnostic=False, frame_limit=None):
     testset.validate()
     testset.validate_layout(config.system.layout_version)
     multi_user = config.system.layout_version == 2
     grid = testset_coordinates(testset)
     selected = select_points(grid, points)
-    frames, batch_size = testset.frames_per_point, testset.batch_size
+    if frame_limit is not None and (not diagnostic or not multi_user or not 0 < frame_limit <= testset.frames_per_point):
+        raise ValueError("A coordinate-preserving frame limit requires a v2 diagnostic prefix")
+    frames, batch_size = frame_limit or testset.frames_per_point, testset.batch_size
     shard_size = _shard_size(testset.shard_frames, batch_size)
     shards_per_point = (frames + shard_size - 1) // shard_size
     plan = [list(_entries(frames, shard_size, grid[point][0] * shards_per_point, *point)) for point in selected]
@@ -195,7 +197,7 @@ def make_testset(testset, config, output, device, root, *, points=None, diagnost
                 known -= len(entries)
                 continue
             point_index, seed = grid[point]
-            model.next_frame_id = point_index * frames
+            model.next_frame_id = point_index * testset.frames_per_point
             if multi_user:
                 model.next_frame_id += sum(entry["frames"] for entry in entries[:known])
                 for entry in entries[known:]:
@@ -223,11 +225,13 @@ def make_testset(testset, config, output, device, root, *, points=None, diagnost
     identity = {"export_schema": 2, "kind": "test", "seed": config.runtime.seed, "batch_size": batch_size,
                 "shard_frames": testset.shard_frames, "data": legacy_data, "testset": settings, "points": selected}
     flags = {"diagnostic": True, "formal": False} if diagnostic else {}
+    if frame_limit is not None:
+        flags["frame_limit"] = frame_limit
     identity.update(flags)
     return _export(output, model, identity, [entry for entries in plan for entry in entries], batches,
                    collect(root), testset=settings, scenarios=testset.channels,
                    points=[{"channel": point[0], "snr_db": point[1], "seed": grid[point][1],
-                            "first_frame_id": grid[point][0] * frames} for point in selected], **flags)
+                            "first_frame_id": grid[point][0] * testset.frames_per_point} for point in selected], **flags)
 
 
 @torch.inference_mode()

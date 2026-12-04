@@ -182,7 +182,7 @@ def run_from_toml(path, output, monkeypatch, *extra):
 
 def test_toml_training_extension_and_validation(tmp_path, monkeypatch):
     path = tiny_toml(tmp_path)
-    run, extended, direct = (tmp_path / name for name in ("run", "extended", "direct"))
+    run, extended, direct, diagnostic = (tmp_path / name for name in ("run", "extended", "direct", "diagnostic"))
     run_from_toml(path, run, monkeypatch)
     anchor = run / "last.pt"
     before = anchor.read_bytes()
@@ -203,7 +203,13 @@ def test_toml_training_extension_and_validation(tmp_path, monkeypatch):
         train(changed, "cpu", TrainOptions.from_experiment(changed, "outer", 42),
               tmp_path / "invalid-config", ROOT, extend_from=anchor)
 
-    path.write_text(longer)
+    path.write_text(longer.replace("patience = 161", "patience = 160"))
+    changed, _ = load_experiment(path)
+    with pytest.raises(ValueError, match="only increase patience"):
+        train(changed, "cpu", TrainOptions.from_experiment(changed, "outer", 42),
+              tmp_path / "decreased-patience", ROOT, extend_from=anchor)
+
+    path.write_text(longer.replace("patience = 161", "patience = 321"))
     experiment, _ = load_experiment(path)
     options = TrainOptions.from_experiment(experiment, "outer", 42)
     with pytest.raises(ValueError, match="data/model signature"):
@@ -214,6 +220,17 @@ def test_toml_training_extension_and_validation(tmp_path, monkeypatch):
     result = check_experiment_training(extended, experiment, "outer", 42, 2)
     assert result["training_extension"]["start_step"] == 1
     assert result["training_extension"]["source_checkpoint_sha256"] == expected["last_checkpoint_sha256"]
+    assert result["training_extension"]["steps"] == {"source": 1, "target": 2}
+    assert result["training_extension"]["patience"] == {"source": 161, "target": 321}
+    smoke_args = ("--extend-from", str(anchor), "--extension-smoke", "--steps", "2")
+    run_from_toml(path, diagnostic, monkeypatch, *smoke_args)
+    history = diagnostic / "history.jsonl"
+    rows = history.read_text().splitlines(keepends=True)
+    history.write_text("".join(rows[:-1]))
+    run_from_toml(path, diagnostic, monkeypatch, *smoke_args, "--resume")
+    assert len(history.read_text().splitlines()) == 2
+    smoke = check_experiment_training(diagnostic, experiment, "outer", 42, 2, smoke=True)
+    assert smoke["formal_training"] is False and smoke["training_extension"]["start_step"] == 1
     a, b = (torch.load(directory / "last.pt", map_location="cpu", weights_only=False)
             for directory in (extended, direct))
     assert a["step"] == b["step"] == 2

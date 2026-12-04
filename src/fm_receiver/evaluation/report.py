@@ -218,6 +218,7 @@ def build_report(directories, output, *, wide=False, analyses=()):
         copies[topology] = directory
         label = {"c_turbo_analysis": "turbo receiver analysis",
                  "c2_analysis": "C2 feedback analysis",
+                 "c3_analysis": "C3 input and capacity ablations",
                  "nrx_long_analysis": "NRX training budget analysis",
                  "multi_mcs_analysis": "MCS 9, 16 and 22 comparison"}.get(manifest.get("kind"),
                                                                        "paired analysis and MD training checks")

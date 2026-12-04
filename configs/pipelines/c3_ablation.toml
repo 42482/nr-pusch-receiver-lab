@@ -1,0 +1,278 @@
+name = "c3_ablation"
+max_hours = 96.0
+job_max_hours = 12.0
+
+[matrix]
+a = [1, 2, 3, 4]
+d = [1, 2, 3]
+seed = [42, 43]
+
+[environments.main]
+python = ".conda/fm-receiver/bin/python"
+
+[[jobs]]
+name = "import_a0_{seed}"
+gpu = false
+local_only = true
+command = ["scripts/import_c3_training.py",
+           "--run", "{root}/results/runs/mu_baseline_formal/jobs/b1_train_u2r4_{seed}/output",
+           "--check", "{root}/results/runs/mu_baseline_formal/jobs/train_check_u2r4_{seed}/output",
+           "--experiment", "{root}/configs/experiments/b1_mu_u2r4.toml",
+           "--seed", "{seed}", "--output", "{output}"]
+smoke_args = []
+
+[[jobs]]
+name = "import_d0_{seed}"
+gpu = false
+local_only = true
+command = ["scripts/import_c3_training.py",
+           "--run", "{root}/results/runs/multi_mcs_formal/jobs/b1_train_mcs22_u2r4_{seed}/output",
+           "--check", "{root}/results/runs/multi_mcs_formal/jobs/train_check_mcs22_u2r4_{seed}/output",
+           "--experiment", "{root}/configs/experiments/b1_mu_mcs22_u2r4.toml",
+           "--seed", "{seed}", "--output", "{output}"]
+smoke_args = []
+
+[[jobs]]
+name = "a{a}_gate_{seed}"
+command = ["scripts/train.py",
+           "--experiment", "{root}/configs/experiments/c3/a{a}.toml",
+           "--stage", "outer", "--seed", "{seed}", "--device", "cuda:0", "--output", "{output}",
+           "--overfit"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_args = ["--gate-smoke", "--steps", "2", "--eval-interval", "1", "--batch-size", "4", "--microbatch", "4"]
+
+[[jobs]]
+name = "a{a}_train_{seed}"
+deps = ["a{a}_gate_{seed}"]
+command = ["scripts/train.py",
+           "--experiment", "{root}/configs/experiments/c3/a{a}.toml",
+           "--stage", "outer", "--seed", "{seed}", "--device", "cuda:0", "--output", "{output}"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_args = ["--steps", "1", "--validation-frames", "4"]
+
+[[jobs]]
+name = "a{a}_check_{seed}"
+gpu = false
+deps = ["a{a}_train_{seed}"]
+command = ["scripts/check_training.py",
+           "--experiment", "{root}/configs/experiments/c3/a{a}.toml",
+           "--b1", "{job:a{a}_train_{seed}}",
+           "--steps", "40000", "--seed", "{seed}", "--output", "{output}",
+           "--stage-artifacts"]
+smoke_args = ["--smoke", "--steps", "1"]
+
+[[jobs]]
+name = "d{d}_gate_{seed}"
+command = ["scripts/train.py",
+           "--experiment", "{root}/configs/experiments/c3/d{d}.toml",
+           "--stage", "outer", "--seed", "{seed}", "--device", "cuda:0", "--output", "{output}",
+           "--overfit"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_args = ["--gate-smoke", "--steps", "2", "--eval-interval", "1", "--batch-size", "4", "--microbatch", "4"]
+
+[[jobs]]
+name = "d{d}_train_{seed}"
+deps = ["d{d}_gate_{seed}"]
+command = ["scripts/train.py",
+           "--experiment", "{root}/configs/experiments/c3/d{d}.toml",
+           "--stage", "outer", "--seed", "{seed}", "--device", "cuda:0", "--output", "{output}",
+           "--record-instability"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_args = ["--steps", "1", "--validation-frames", "4"]
+
+[[jobs]]
+name = "d{d}_check_{seed}"
+gpu = false
+deps = ["d{d}_train_{seed}"]
+command = ["scripts/check_training.py",
+           "--experiment", "{root}/configs/experiments/c3/d{d}.toml",
+           "--b1", "{job:d{d}_train_{seed}}",
+           "--steps", "40000", "--seed", "{seed}", "--output", "{output}",
+           "--stage-artifacts", "--allow-instability"]
+smoke_args = ["--smoke", "--steps", "1"]
+
+[[jobs]]
+name = "d4_train_{seed}"
+deps = ["import_d0_{seed}"]
+command = ["scripts/train.py",
+           "--experiment", "{root}/configs/experiments/c3/d4.toml",
+           "--stage", "outer", "--seed", "{seed}", "--device", "cuda:0", "--output", "{output}",
+           "--extend-from", "{job:import_d0_{seed}}/training/last.pt",
+           "--allow-source-change", "--record-instability"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_args = ["--extension-smoke", "--steps", "40001"]
+
+[[jobs]]
+name = "d4_check_{seed}"
+gpu = false
+deps = ["d4_train_{seed}", "import_d0_{seed}"]
+command = ["scripts/check_training.py",
+           "--experiment", "{root}/configs/experiments/c3/d4.toml",
+           "--b1", "{job:d4_train_{seed}}",
+           "--extension-anchor", "{job:import_d0_{seed}}",
+           "--steps", "80000", "--seed", "{seed}", "--output", "{output}",
+           "--stage-artifacts", "--allow-instability"]
+smoke_args = ["--smoke", "--steps", "40001"]
+
+[[jobs]]
+name = "testset_pilot"
+command = ["scripts/make_dataset.py",
+           "--testset", "{root}/configs/testsets/c3_pilot_u2r4_test.toml",
+           "--device", "cuda:0", "--output", "{output}"]
+resume_when = "manifest.json"
+smoke_args = ["--frames-per-point", "4", "--preserve-point-coordinates", "--points", "tdl-a:-6,tdl-a:0,tdl-a:4,tdl-a:10"]
+
+[[jobs]]
+name = "check_pilot_pairing"
+gpu = false
+local_only = true
+deps = ["testset_pilot"]
+command = ["scripts/check_c3_pairing.py",
+           "--source", "{root}/results/runs/b_detect_formal/jobs/testset_u2r4/output",
+           "--target", "{job:testset_pilot}",
+           "--output", "{output}"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "eval_a_{seed}"
+local_only = true
+deps = ["a1_check_{seed}", "a2_check_{seed}", "a3_check_{seed}", "a4_check_{seed}"]
+command = ["scripts/evaluate_c3.py",
+           "--group", "a", "--dataset", "{root}/results/runs/b_detect_formal/jobs/testset_u2r4/output",
+           "--output", "{output}", "--device", "cuda:0", "--stop", "fixed", "--per-frame",
+           "--seed", "{seed}",
+           "--dataset-reference", "{root}/results/runs/b_detect_formal/jobs/eval_u2r4_{seed}/output/manifest.json",
+           "--training", "a1={job:a1_check_{seed}}",
+           "--training", "a2={job:a2_check_{seed}}",
+           "--training", "a3={job:a3_check_{seed}}",
+           "--training", "a4={job:a4_check_{seed}}"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+smoke_args = ["--smoke", "--frames-per-point", "4", "--points", "tdl-a:-6,tdl-a:0,tdl-a:4,tdl-a:10,tdl-c300:-6,tdl-c300:10,double-tdl:6,double-tdl:10"]
+
+[[jobs]]
+name = "eval_pilot_base"
+deps = ["testset_pilot"]
+command = ["scripts/evaluate_c3.py",
+           "--group", "pilot-base", "--dataset", "{job:testset_pilot}",
+           "--output", "{output}", "--device", "cuda:0", "--stop", "fixed", "--per-frame"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+smoke_args = ["--smoke", "--frames-per-point", "4"]
+
+[[jobs]]
+name = "eval_pilot_{seed}"
+deps = ["testset_pilot", "import_a0_{seed}", "a1_check_{seed}", "a2_check_{seed}", "a3_check_{seed}", "a4_check_{seed}"]
+command = ["scripts/evaluate_c3.py",
+           "--group", "pilot", "--dataset", "{job:testset_pilot}",
+           "--output", "{output}", "--device", "cuda:0", "--stop", "fixed", "--per-frame",
+           "--seed", "{seed}",
+           "--training", "a0={job:import_a0_{seed}}",
+           "--training", "a1={job:a1_check_{seed}}",
+           "--training", "a2={job:a2_check_{seed}}",
+           "--training", "a3={job:a3_check_{seed}}",
+           "--training", "a4={job:a4_check_{seed}}"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+smoke_args = ["--smoke", "--frames-per-point", "4"]
+
+[[jobs]]
+name = "eval_d_{seed}"
+local_only = true
+deps = ["d1_check_{seed}", "d2_check_{seed}", "d3_check_{seed}", "d4_check_{seed}"]
+command = ["scripts/evaluate_c3.py",
+           "--group", "d", "--dataset", "{root}/results/runs/multi_mcs_formal/jobs/testset_mcs22_u2r4/output",
+           "--output", "{output}", "--device", "cuda:0", "--stop", "fixed", "--per-frame",
+           "--seed", "{seed}",
+           "--dataset-reference", "{root}/results/runs/multi_mcs_formal/jobs/eval_mcs22_u2r4_{seed}/output/manifest.json",
+           "--training", "d1={job:d1_check_{seed}}",
+           "--training", "d2={job:d2_check_{seed}}",
+           "--training", "d3={job:d3_check_{seed}}",
+           "--training", "d4={job:d4_check_{seed}}"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+smoke_args = ["--smoke", "--frames-per-point", "4", "--points", "tdl-a:4,tdl-a:20,tdl-c300:4,tdl-c300:17.5,tdl-c300:20,double-tdl:17.5,double-tdl:20"]
+
+[[jobs]]
+name = "latency"
+local_only = true
+deps = ["import_a0_42", "a1_check_42", "a2_check_42", "a3_check_42", "a4_check_42", "import_d0_42", "d1_check_42", "d2_check_42", "d3_check_42", "d4_check_42", "d1_check_43", "d2_check_43", "d3_check_43", "d4_check_43"]
+command = ["scripts/profile_c3_latency.py",
+           "--device", "cuda:0", "--output", "{output}",
+           "--training", "a0-42={job:import_a0_42}",
+           "--training", "a1-42={job:a1_check_42}",
+           "--training", "a2-42={job:a2_check_42}",
+           "--training", "a3-42={job:a3_check_42}",
+           "--training", "a4-42={job:a4_check_42}",
+           "--training", "d0-42={job:import_d0_42}",
+           "--training", "d1-42={job:d1_check_42}",
+           "--training", "d2-42={job:d2_check_42}",
+           "--training", "d3-42={job:d3_check_42}",
+           "--training", "d4-42={job:d4_check_42}",
+           "--training", "d1-43={job:d1_check_43}",
+           "--training", "d2-43={job:d2_check_43}",
+           "--training", "d3-43={job:d3_check_43}",
+           "--training", "d4-43={job:d4_check_43}"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "analyze_c3"
+gpu = false
+local_only = true
+deps = ["testset_pilot", "check_pilot_pairing", "eval_pilot_base", "latency", "eval_a_42", "eval_a_43", "eval_pilot_42", "eval_pilot_43", "eval_d_42", "eval_d_43", "import_a0_42", "import_a0_43", "a1_check_42", "a1_check_43", "a2_check_42", "a2_check_43", "a3_check_42", "a3_check_43", "a4_check_42", "a4_check_43", "import_d0_42", "import_d0_43", "d1_check_42", "d1_check_43", "d2_check_42", "d2_check_43", "d3_check_42", "d3_check_43", "d4_check_42", "d4_check_43"]
+command = ["scripts/analyze_c3.py",
+           "--b-run", "{root}/results/runs/b_detect_formal",
+           "--multi-mcs-run", "{root}/results/runs/multi_mcs_formal",
+           "--pilot-dataset", "{job:testset_pilot}",
+           "--pairing", "{job:check_pilot_pairing}",
+           "--pilot-base", "{job:eval_pilot_base}",
+           "--latency", "{job:latency}",
+           "--output", "{output}",
+           "--eval-a", "42={job:eval_a_42}",
+           "--eval-a", "43={job:eval_a_43}",
+           "--eval-pilot", "42={job:eval_pilot_42}",
+           "--eval-pilot", "43={job:eval_pilot_43}",
+           "--eval-d", "42={job:eval_d_42}",
+           "--eval-d", "43={job:eval_d_43}",
+           "--training", "a0-42={job:import_a0_42}",
+           "--training", "a0-43={job:import_a0_43}",
+           "--training", "a1-42={job:a1_check_42}",
+           "--training", "a1-43={job:a1_check_43}",
+           "--training", "a2-42={job:a2_check_42}",
+           "--training", "a2-43={job:a2_check_43}",
+           "--training", "a3-42={job:a3_check_42}",
+           "--training", "a3-43={job:a3_check_43}",
+           "--training", "a4-42={job:a4_check_42}",
+           "--training", "a4-43={job:a4_check_43}",
+           "--training", "d0-42={job:import_d0_42}",
+           "--training", "d0-43={job:import_d0_43}",
+           "--training", "d1-42={job:d1_check_42}",
+           "--training", "d1-43={job:d1_check_43}",
+           "--training", "d2-42={job:d2_check_42}",
+           "--training", "d2-43={job:d2_check_43}",
+           "--training", "d3-42={job:d3_check_42}",
+           "--training", "d3-43={job:d3_check_43}",
+           "--training", "d4-42={job:d4_check_42}",
+           "--training", "d4-43={job:d4_check_43}"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "report"
+gpu = false
+local_only = true
+deps = ["analyze_c3"]
+command = ["scripts/report.py",
+           "--wide", "--output", "{output}", "--analysis", "{job:analyze_c3}",
+           "{job:eval_pilot_base}",
+           "{job:eval_a_42}",
+           "{job:eval_a_43}",
+           "{job:eval_pilot_42}",
+           "{job:eval_pilot_43}",
+           "{job:eval_d_42}",
+           "{job:eval_d_43}"]
+smoke_args = []

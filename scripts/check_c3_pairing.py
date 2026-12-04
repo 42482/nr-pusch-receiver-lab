@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Verify persisted TDL-A pairs across PUSCH slots and record the analysis mode."""
+
+import argparse
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+
+from fm_receiver.builders import build_pusch
+from fm_receiver.config.loader import link_from_dataset
+from fm_receiver.data import shards
+from fm_receiver.evaluation.oracle import _check_layout
+from fm_receiver.paths import output_path
+from fm_receiver.runtime import seed_all
+from fm_receiver.sionna_adapter import verify_slot_override
+
+CHANNEL = "tdl-a"
+TOLERANCE = 1e-5
+NUMERIC = ("h_true", "noise_variance", "data_re_y")
+
+
+def _generation(metadata):
+    system = metadata["system_config"]
+    return {"layout_id": metadata["layout_id"], "slot": system["system"]["slot_number"],
+            "device": system["runtime"]["device"], "precision": system["receiver"]["precision"],
+            "channel_index_sha256": metadata["channel_index"]["sha256"]}
+
+
+def _point_shards(metadata):
+    groups = defaultdict(list)
+    for entry in metadata["shards"]:
+        if entry["channel"] == CHANNEL:
+            groups[entry["snr_db"]].append(entry)
+    return groups
+
+
+def _numeric_difference(a, b, record):
+    if np.array_equal(a, b):
+        return
+    dtype = np.result_type(a, b, np.float64)
+    a, b = a.astype(dtype), b.astype(dtype)
+    difference = np.abs(a - b)
+    scale = np.maximum(np.abs(a), np.abs(b))
+    np.divide(difference, scale, out=scale, where=scale != 0)
+    record["max_abs"] = max(record["max_abs"], float(difference.max()))
+    record["max_rel"] = max(record["max_rel"], float(scale.max()))
+
+
+def _check_frames(source, target, a, b, mask, *, smoke, result):
+    source_points = {p["snr_db"]: p for p in a["points"] if p["channel"] == CHANNEL}
+    if any(p["channel"] != CHANNEL for p in b["points"]):
+        raise ValueError("Slot 7 dataset must contain only TDL-A")
+    target_points = {p["snr_db"]: p for p in b["points"]}
+    expected_points = [snr for snr in source_points if not smoke or snr in target_points]
+    source_shards, target_shards = _point_shards(a), _point_shards(b)
+    if (list(target_points) != expected_points or set(target_shards) != target_points.keys()
+            or set(source_shards) != source_points.keys() or not expected_points
+            or any(entry["channel"] != CHANNEL for entry in b["shards"])):
+        raise ValueError("TDL-A point coverage or order differs")
+    fields = ("snr_db", "seed_base", "channel_seed_stride", "batch_size", "shard_frames", "store_channel",
+              "frames_per_point")
+    if any(a["testset"][key] != b["testset"][key] for key in fields):
+        raise ValueError("TDL-A testset coordinate settings differ")
+    target_frames = b["identity"]["frame_limit"] if smoke else b["testset"]["frames_per_point"]
+    first_mismatch = None
+    for snr in expected_points:
+        point = target_points[snr]
+        if point != source_points[snr]:
+            raise ValueError(f"TDL-A seed or frame start differs at {snr} dB")
+        groups = source_shards[snr], target_shards[snr]
+        if (sum(shard["frames"] for shard in groups[0]) != a["testset"]["frames_per_point"]
+                or sum(shard["frames"] for shard in groups[1]) != target_frames
+                or len(groups[0]) < len(groups[1]) or not smoke and len(groups[0]) != len(groups[1])):
+            raise ValueError(f"TDL-A frame coverage differs at {snr} dB")
+        start = point["first_frame_id"]
+        for src, dst in zip(*groups):
+            n = dst["frames"]
+            if (not smoke and src["frames"] != n) or src["frames"] < n:
+                raise ValueError(f"TDL-A shard boundaries differ at {snr} dB")
+            left, left_bits = shards.read_shard(source, a, src, with_labels=True)
+            right, right_bits = shards.read_shard(target, b, dst, with_labels=True)
+            ids = np.arange(start, start + n, dtype=np.int64)
+            if not np.array_equal(left["frame_ids"][:n], ids) or not np.array_equal(right["frame_ids"], ids):
+                raise ValueError(f"TDL-A frame IDs differ at {snr} dB")
+            for field in ("tb_bits", "mapper_bits"):
+                if not np.array_equal(left_bits[field][:n], right_bits[field]):
+                    first_mismatch = first_mismatch or f"TDL-A {field} differ at {snr} dB, starting at frame {start}"
+            h_left = shards.read_channel_shard(source, a, src, left)[:n]
+            h_right = shards.read_channel_shard(target, b, dst, right)
+            for field, x, y in (("h_true", h_left, h_right), ("noise_variance", left["no"][:n], right["no"]),
+                                ("data_re_y", left["y"][:n, ..., mask], right["y"][..., mask])):
+                _numeric_difference(x, y, result["differences"][field])
+            start += n
+            result["checked_frames"] += n
+        result["points"].append(point | {"frames": target_frames})
+    if first_mismatch:
+        raise ValueError(first_mismatch)
+
+
+def check_pairing(source, target, *, smoke=False):
+    source, target = Path(source), Path(target)
+    result = {"status": "completed", "kind": "c3_pairing_check", "smoke": smoke,
+              "source_dataset_sha256": shards.sha256(source / "manifest.json"),
+              "target_dataset_sha256": shards.sha256(target / "manifest.json"),
+              "relative_tolerance": TOLERANCE, "relative_definition": "max elementwise |a-b|/max(|a|,|b|)",
+              "checked_frames": 0, "points": [], "differences": {key: {"max_abs": 0., "max_rel": 0.} for key in NUMERIC}}
+    try:
+        a, b = (shards.read_manifest(path) for path in (source, target))
+        result.update(source=_generation(a), target=_generation(b))
+        if bool(b.get("diagnostic")) != smoke or a.get("diagnostic"):
+            raise ValueError("Pairing requires a frozen source and the requested target coverage")
+        adapters, links = [], []
+        seed_all(42, "cpu")
+        for path, metadata in ((source, a), (target, b)):
+            link = link_from_dataset(metadata["system_config"])
+            adapter = build_pusch(link, "cpu").adapter
+            _check_layout(path, metadata, adapter)
+            shards.read_channel_index(path, metadata)
+            adapters.append(adapter)
+            links.append(link)
+        override = verify_slot_override(links[0], adapters[0], links[1], adapters[1])
+        if override["overrides"]["slot_number"] != {"source": 0, "target": 7}:
+            raise ValueError("Expected the slot 0 to slot 7 comparison")
+        result.update(pilot_support_equal=True, pilot_values_differ=True)
+        _check_frames(source, target, a, b, adapters[0].data_mask.any(0).numpy(), smoke=smoke, result=result)
+        worst = max(record["max_rel"] for record in result["differences"].values())
+        if worst > TOLERANCE:
+            raise ValueError("Across-slot numerical differences exceed the relative tolerance")
+        result["pairing"] = "exact" if worst == 0 else "numerically_equivalent"
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        result.update(pairing="failed", reason=str(exc))
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--target", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--smoke", action="store_true")
+    args = parser.parse_args()
+    output = output_path(args.output, args.source, args.target)
+    record = check_pairing(args.source, args.target, smoke=args.smoke)
+    with shards.empty_output(output):
+        shards.write_json(output / "manifest.json", record)
+    print(f"Slot pairing {record['pairing']}, {record['checked_frames']} frames checked", flush=True)
+
+
+if __name__ == "__main__":
+    main()

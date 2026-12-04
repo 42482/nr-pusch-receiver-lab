@@ -19,11 +19,15 @@ def main():
     parser.add_argument("--device")
     parser.add_argument("--points")
     parser.add_argument("--frames-per-point", type=int, help="Override the testset size for diagnostics")
+    parser.add_argument("--preserve-point-coordinates", action="store_true",
+                        help="Limit each point to a prefix while retaining the configured frame IDs")
     parser.add_argument("--frames", type=int, help="Limit the training export size for diagnostics")
     parser.add_argument("--stage")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--kind", choices=("overfit", "train", "validation"))
     args = parser.parse_args()
+    if args.preserve_point_coordinates and (not args.testset or args.frames_per_point is None):
+        parser.error("--preserve-point-coordinates requires --testset and --frames-per-point")
     root = Path(__file__).resolve().parents[1]
     prepare_cache(root)
     from fm_receiver.data.datasets import export_training, make_testset, parse_points
@@ -34,11 +38,12 @@ def main():
             if any(value is not None for value in (args.stage, args.seed, args.kind, args.frames)):
                 parser.error("--stage, --seed, --kind and --frames are for training exports")
             testset, config, _ = load_testset(args.testset)
-            if args.frames_per_point is not None:
+            if args.frames_per_point is not None and not args.preserve_point_coordinates:
                 testset = replace(testset, frames_per_point=args.frames_per_point)
             make_testset(testset, config, output, resolve_device(args.device or config.runtime.device),
                          root, points=parse_points(args.points) if args.points is not None else None,
-                         diagnostic=args.frames_per_point is not None)
+                         diagnostic=args.frames_per_point is not None,
+                         frame_limit=args.frames_per_point if args.preserve_point_coordinates else None)
         else:
             if args.points is not None or args.frames_per_point is not None:
                 parser.error("--points and --frames-per-point are for testsets")

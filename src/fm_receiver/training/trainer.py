@@ -3,6 +3,7 @@
 from dataclasses import asdict, fields, replace
 from pathlib import Path
 import json
+import math
 import os
 from shutil import copyfile
 import signal
@@ -42,6 +43,10 @@ TRAIN_SPEED_FILE = "training_speed_mps.f32"
 VALIDATION_SPEED_FILE = "validation_speed_mps.npz"
 
 
+class TrainingInstability(FloatingPointError):
+    """A nonfinite training loss or gradient."""
+
+
 def build_training(experiment: Experiment, device, options):
     check_training_layout(experiment, options.stage)
     config = experiment.link
@@ -75,12 +80,12 @@ def _backward_batch(data, networks, options, step, microbatch):
             for llr, _ in networks.turbo_rounds(batch.observation):
                 loss = F.binary_cross_entropy_with_logits(llr, batch.labels.mapper_bits)
                 if not bool(torch.isfinite(loss)):
-                    raise FloatingPointError("Nonfinite B1-turbo training loss")
+                    raise TrainingInstability("Nonfinite B1-turbo training loss")
                 (weight * loss).backward()
             continue
         loss, _, _, _ = networks.loss(batch, llr_scale=scale)
         if not bool(torch.isfinite(loss)):
-            raise FloatingPointError("Nonfinite training loss")
+            raise TrainingInstability("Nonfinite training loss")
         (loss * microbatch / options.batch_size).backward()
 
 
@@ -119,8 +124,9 @@ def optimizer_step(data, networks, optimizer, options, step, microbatch):
         module = getattr(networks, name)
         if module is not None:
             grads = [p.grad for p in module.parameters() if p.grad is not None]
-            if not grads or not all(bool(torch.isfinite(g).all()) for g in grads) or not any(
-                    bool((g != 0).any()) for g in grads):
+            if not all(bool(torch.isfinite(g).all()) for g in grads):
+                raise TrainingInstability(f"Nonfinite gradient in {name}")
+            if not any(bool((g != 0).any()) for g in grads):
                 raise FloatingPointError(f"Missing/nonfinite gradient in {name}")
     nn.utils.clip_grad_norm_(networks.parameters(), options.gradient_clip, error_if_nonfinite=True)
     optimizer.step()
@@ -332,18 +338,25 @@ def _json_identity(value):
     return json.loads(json.dumps(value, default=json_default))
 
 
-def completed_checkpoint(path, manifest, layout_id, signature, *, model_kind):
-    """Verify a completed formal v2 run against an independently reconstructed signature."""
+def verify_training_identity(manifest, layout_id, signature):
     expected = _json_identity(signature)
-    steps = expected["stage_config"]["steps"]
-    if (manifest.get("status") != "completed" or manifest.get("formal_training") is not True
-            or manifest.get("label") != expected["label"] or manifest.get("step") != steps):
-        raise ValueError("Expected completed formal training with the requested label and step")
-    if (manifest.get("signature") != expected or manifest.get("layout_id") != layout_id
+    if (manifest.get("label") != expected["label"] or manifest.get("signature") != expected
+            or manifest.get("layout_id") != layout_id
             or manifest.get("bp_contract") != bp20_contract()
             or any(manifest.get(key) != expected[key] for key in
                    ("stage", "seed", "config", "stage_config", "model_config"))):
         raise ValueError("Training manifest data/model signature or layout differs from the experiment")
+    return expected
+
+
+def completed_checkpoint(path, manifest, layout_id, signature, *, model_kind, formal=True):
+    """Verify a completed v2 run against an independently reconstructed signature."""
+    steps = signature["stage_config"]["steps"]
+    if (manifest.get("status") != "completed" or manifest.get("formal_training") is not formal
+            or manifest.get("label") != signature["label"] or manifest.get("step") != steps):
+        raise ValueError("Expected completed formal training with the requested label and step"
+                         if formal else "Expected completed diagnostic training with the requested label and step")
+    expected = verify_training_identity(manifest, layout_id, signature)
     digest = manifest.get("last_checkpoint_sha256")
     if not digest:
         raise ValueError("Completed formal training lacks a committed last.pt SHA256")
@@ -360,24 +373,31 @@ def completed_checkpoint(path, manifest, layout_id, signature, *, model_kind):
     return checkpoint, actual
 
 
-def _extension_checkpoint(path, experiment, options, layout_id, signature, device):
+def _extension_checkpoint(path, experiment, options, layout_id, signature, device, *, smoke=False):
     source = path.parent
     manifest = json.loads((source / "manifest.json").read_text())
     start = manifest.get("step")
     if type(start) is not int or not 0 < start < options.steps:
         raise ValueError("Training extension requires a strict increase in steps")
+    if smoke and options.steps != start + 1:
+        raise ValueError("Diagnostic extension must run exactly one update after the anchor")
+    patience = manifest.get("signature", {}).get("stage_config", {}).get("patience")
+    if type(patience) is not int or options.patience < patience:
+        raise ValueError("Training extension may only increase patience")
     source_config = _json_identity(experiment.to_dict())
-    source_config["training"]["stages"][options.stage]["steps"] = start
+    source_config["training"]["stages"][options.stage].update(steps=start, patience=patience)
     if json.loads((source / "resolved_config.json").read_text()) != source_config:
-        raise ValueError("Training extension requires identical experiment configuration except steps")
-    source_signature = signature | {"stage_config": signature["stage_config"] | {"steps": start}}
+        raise ValueError("Training extension requires identical experiment configuration except steps and patience")
+    source_signature = signature | {"stage_config": signature["stage_config"] | {"steps": start, "patience": patience}}
     checkpoint, digest = completed_checkpoint(path, manifest, layout_id, source_signature, model_kind=options.stage)
     if (manifest.get("device") != device or not checkpoint.get("optimizer", {}).get("state")
             or not {"python", "numpy", "torch", "cuda"} <= checkpoint.get("random_state", {}).keys()
             or device.startswith("cuda") and len(checkpoint["random_state"]["cuda"]) != torch.cuda.device_count()):
         raise ValueError("Training extension requires the original device configuration, AdamW and RNG state")
     return checkpoint, {"source_checkpoint": str(path), "source_checkpoint_sha256": digest,
-                        "start_step": start}, manifest
+                        "start_step": start, "steps": {"source": start, "target": options.steps},
+                        "patience": {"source": patience, "target": options.patience},
+                        "source_elapsed_seconds": checkpoint["elapsed_seconds"]}, manifest
 
 
 def _speed_values(batch):
@@ -485,7 +505,8 @@ def _init_identity(records):
 
 
 def train(experiment: Experiment, device, options, output, root, resume=False,
-          allow_source_change=False, *, init=None, config_files=(), artifact_root=None, extend_from=None):
+          allow_source_change=False, *, init=None, config_files=(), artifact_root=None, extend_from=None,
+          extension_smoke=False):
     check_training_layout(experiment, options.stage)
     options.validate()
     init = {} if init is None else init
@@ -494,12 +515,15 @@ def train(experiment: Experiment, device, options, output, root, resume=False,
     if init.keys() - {"outer", "inner"}:
         raise ValueError("Checkpoint initialization requires outer or inner network names")
     output = Path(output)
+    if extension_smoke and (options.overfit or set(options.stage_overrides) - RESOURCE_OVERRIDES != {"steps"}
+                            or not (resume or extend_from is not None)):
+        raise ValueError("Diagnostic extension requires an explicit step limit on an extension run")
     if extend_from is not None:
         extend_from = Path(extend_from).resolve()
         if resume or init or (experiment.receiver.kind, experiment.link.system.layout_version, options.stage) != (
                 "b1", 2, "outer"):
             raise ValueError("Training extension requires a new B1 v2 outer run without --resume or --init")
-        if (not _formal_training(options) or options != type(options).from_experiment(
+        if ((not _formal_training(options) and not extension_smoke) or options != type(options).from_experiment(
                 experiment, options.stage, options.seed, **options.stage_overrides)):
             raise ValueError("Training extension requires formal options with the new step limit in TOML")
         if output.resolve().is_relative_to(extend_from.parent) or extend_from.is_relative_to(output.resolve()):
@@ -508,11 +532,11 @@ def train(experiment: Experiment, device, options, output, root, resume=False,
         output.mkdir(parents=True, exist_ok=False)
     with writer_lock(output):
         return _train(experiment, device, options, output, root, resume, allow_source_change,
-                      init, config_files, artifact_root or root, extend_from)
+                      init, config_files, artifact_root or root, extend_from, extension_smoke)
 
 
 def _train(experiment, device, options, output, root, resume, allow_source_change, init, config_files, artifact_root,
-           extend_from):
+           extend_from, extension_smoke):
     stage = STAGES[options.stage]
     model, codec, networks = build_training(experiment, device, options)
     is_md = networks.md is not None
@@ -554,6 +578,7 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
     validation_record = None
     initial_validation = None
     recorded_signature = _json_identity(signature)
+    formal = _formal_training(options)
     extension = None
     anchor_manifest = None
     restart = None
@@ -562,13 +587,16 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
         # once the interrupted attempt's identity is confirmed.
         restart = _restart_record(output, recorded_signature)
         if restart and (extension := restart.get("training_extension")):
-            if restart["signature"] != recorded_signature or not _formal_training(options) or init:
+            if (restart["signature"] != recorded_signature or (not formal and not extension_smoke) or init
+                    or restart.get("formal_training") is not formal):
                 raise ValueError("Extension restart requires the original target training configuration")
             extend_from = Path(extension["source_checkpoint"])
+        elif extension_smoke:
+            raise ValueError("Diagnostic extension restart needs an extension manifest")
         resume = False
     if extend_from is not None:
         checkpoint, verified, anchor_manifest = _extension_checkpoint(
-            extend_from, experiment, options, layout_id, signature, device)
+            extend_from, experiment, options, layout_id, signature, device, smoke=extension_smoke)
         if extension is not None and extension != verified:
             raise ValueError("Training extension anchor changed after the interrupted setup")
         extension = verified
@@ -587,8 +615,11 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
                 checkpoint = load_checkpoint(output / "last.pt", device, layout_id, **checkpoint_checks)
             extension = checkpoint.get("training_extension")
             if extension is not None and (previous.get("training_extension") != extension
-                    or checkpoint["signature"] != signature or not _formal_training(options) or init):
+                    or checkpoint["signature"] != signature or (not formal and not extension_smoke) or init
+                    or previous.get("formal_training") is not formal):
                 raise ValueError("Extension resume requires the original target training configuration")
+            if extension_smoke and extension is None:
+                raise ValueError("Diagnostic extension resume needs an extension checkpoint")
             if not resume_signature_matches(checkpoint, signature):
                 raise ValueError("Resume requires identical data/optimizer configuration")
         recorded_models = checkpoint_model_config(checkpoint)
@@ -676,9 +707,9 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
               "provenance": provenance, "init_checkpoints": init_checkpoints,
               "resume_source_changes": resume_source_changes,
               "layout_id": layout_id, **decoder_record,
-              "device": device, "formal_training": _formal_training(options), "signature": recorded_signature}
+              "device": device, "formal_training": formal, "signature": recorded_signature}
     if extension is not None:
-        # The anchor was verified as formal. This run still requires the TOML step limit and formal options.
+        # A diagnostic extension uses the same anchor and commits one additional update.
         status["training_extension"] = extension
     if is_md:
         status.update(md_contract=contract, trainable_parameters=sum(p.numel() for p in networks.parameters()
@@ -777,6 +808,8 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
     def commit_validation():
         nonlocal metrics, validation_record, initial_validation, validated_step, stale
         metrics = run_validation(networks)
+        if experiment.receiver.kind == "b1" and not math.isfinite(metrics["mapper_bce"]):
+            raise TrainingInstability("Nonfinite validation Mapper BCE")
         if mobility and not (output / VALIDATION_SPEED_FILE).exists():
             _save_validation_speeds(data, options, output)
         if md_fixture is not None:
@@ -821,7 +854,7 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
             speed_stream = _open_speed_trace(output, start_step * options.batch_size, model.components.adapter.num_tx)
             status["training_speeds"] = {"path": TRAIN_SPEED_FILE, "dtype": "<f4",
                                          "axes": ["training_frame", "ue"]}
-        if record_validation and validation_record is not None:
+        if validation_record is not None and (record_validation or config.system.layout_version == 2):
             write_history(output, validation_row(validation_record))
         if is_md and step in (0, options.steps) and validation_record is None:
             commit_validation()
@@ -883,6 +916,9 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
         if validated_step == step or not validation_due():
             save()
         status.update(status="failed", step=step, error=str(exc))
+        if isinstance(exc, TrainingInstability):
+            status.update(instability="nonfinite_loss_or_gradient",
+                          elapsed_seconds=previous_elapsed + time.monotonic() - started)
         if isinstance(exc, MdValidationError) and md_fixture is not None:
             endpoint = "initial" if step == 0 else "final"
             md_fixture[endpoint] = {"step": step, "finite": exc.finite}

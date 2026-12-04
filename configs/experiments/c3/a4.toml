@@ -1,0 +1,48 @@
+label = "c3_a4_u2r4"
+system = "../../system/pusch_4prb_mcs9_u2r4.toml"
+
+[receiver]
+kind = "b1"
+
+[model.outer]
+input_features = "y-only"
+embed_channels = [64, 128]
+kernel_size = 3
+d_model = 128
+num_layers = 2
+num_heads = 8
+ffn_dim = 512
+dropout = 0.0
+noise_feature = true
+
+[training]
+seeds = [42, 43]
+weight_decay = 1e-4
+gradient_clip = 1.0
+
+[training.overfit]
+frames = 64
+channel = "awgn"
+snr_db = 2.0
+seed_base = 100000
+max_steps = 4000
+eval_interval = 50
+mapper_ber_max = 1e-3
+
+[training.stages.outer]
+steps = 40000
+learning_rate = 1e-3
+batch_size = 16
+microbatch = 4
+eval_interval = 250
+validation_frames = 4096
+patience = 161
+max_hours = 12.0
+
+[training.stages.outer.data]
+channels = ["tdl-a"]
+channel_weights = [1.0]
+snr_db = [-8.0, 8.0]
+train_seed_base = 1000000
+seed_stride = 1000000
+validation_seed_base = 50000000
