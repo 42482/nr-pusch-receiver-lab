@@ -83,8 +83,12 @@ class PuschAdapter:
             raise RuntimeError("Unexpected layout_version=2 PUSCH allocation")
         self.codec_identity = validate_v2_codec(self.pusch_config, self.encoder, system.mcs_index)
 
+        pilots = rg.pilot_pattern.pilots.detach().cpu()
+        reserved = self.type_grid[:, 0] == 1
+        self.pilot_mask = torch.zeros_like(reserved).masked_scatter_(reserved, pilots[:, 0].ne(0))
+        self.pilot_grid = torch.zeros(reserved.shape, dtype=pilots.dtype).masked_scatter_(reserved, pilots[:, 0])
         arrays = {"type_grid": self.type_grid.numpy(),
-                  "pilots": rg.pilot_pattern.pilots.detach().cpu().numpy(),
+                  "pilots": pilots.numpy(),
                   "data_re_indices": self.data_re_indices.numpy()}
         self.layout_id = v2_layout_id(system, ue_table, int(rg.cyclic_prefix_length), arrays)
 
@@ -164,6 +168,30 @@ class PuschAdapter:
                 value.update(mcs_table=pc.tb.mcs_table, mcs_index=pc.tb.mcs_index,
                              codec=self.codec_identity, data_re_order=mapper_order(self.qm))
         return value
+
+
+def verify_slot_override(source_link, source, target_link, target):
+    """Verify the complete v2 PUSCH structure before allowing a slot change."""
+    source_system, target_system = source_link.system, target_link.system
+    source_slot, target_slot = source_system.slot_number, target_system.slot_number
+    source_fields, target_fields = asdict(source_system), asdict(target_system)
+    del source_fields["slot_number"], target_fields["slot_number"]
+    source_metadata = source.metadata()
+    if (source.layout_version != 2 or target.layout_version != 2 or source_fields != target_fields
+            or source.pusch_config.carrier.slot_number != source_slot
+            or target.pusch_config.carrier.slot_number != target_slot
+            or source_link.dmrs != target_link.dmrs or source_link.baseline != target_link.baseline
+            or source.ue_table != target.ue_table or source.codec_identity != target.codec_identity
+            or any(source_metadata[key] != value for key, value in target.metadata().items()
+                   if key != "layout_id")
+            or not all(torch.equal(getattr(source, name), getattr(target, name))
+                       for name in ("type_grid", "pilot_mask", "data_re_indices"))):
+        raise ValueError("Slot override requires identical v2 PUSCH structure")
+    if source_slot == target_slot or source.layout_id == target.layout_id or torch.equal(
+            source.pilot_grid, target.pilot_grid):
+        raise ValueError("Slot override requires a different slot and different pilot values")
+    return {"source_layout_id": source.layout_id, "target_layout_id": target.layout_id,
+            "overrides": {"slot_number": {"source": source_slot, "target": target_slot}}}
 
 
 def encoder_from_transmitter(transmitter):

@@ -331,9 +331,9 @@ class ExecutionTests(unittest.TestCase):
             atomic_json(spec, {"name": "test", "root": str(directory), "output": str(directory / "job"),
                                "gpu_uuid": "GPU-lock-test", "max_hours": 1,
                                "argv": [sys.executable, "-I", "-c", task, str(started), str(release)]})
-            worker = ("import sys; from fm_receiver.jobs import worker; "
-                      "worker._gpu_probe = lambda *args: None; raise SystemExit(worker.run_job(sys.argv[1]))")
-            process = subprocess.Popen([sys.executable, "-I", "-c", worker, str(spec)])
+            worker = ("import sys; sys.path.insert(0, sys.argv[1]); from fm_receiver.jobs import worker; "
+                      "worker._gpu_probe = lambda *args: None; raise SystemExit(worker.run_job(sys.argv[2]))")
+            process = subprocess.Popen([sys.executable, "-I", "-B", "-c", worker, str(ROOT / "src"), str(spec)])
             try:
                 deadline = time.monotonic() + 5
                 while not started.exists() and process.poll() is None and time.monotonic() < deadline:

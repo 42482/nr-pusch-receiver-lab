@@ -169,14 +169,18 @@ def _write_dataset(output, model, identity, entries, batches, provenance, metada
     return manifest
 
 
+def testset_coordinates(testset):
+    return {(channel, snr): (ci * len(testset.snr_db) + si,
+                             testset.seed_base + ci * testset.channel_seed_stride + si)
+            for ci, channel in enumerate(testset.channels) for si, snr in enumerate(testset.snr_db)}
+
+
 @torch.inference_mode()
 def make_testset(testset, config, output, device, root, *, points=None, diagnostic=False):
     testset.validate()
     testset.validate_layout(config.system.layout_version)
     multi_user = config.system.layout_version == 2
-    grid = {(channel, snr): (ci * len(testset.snr_db) + si,
-                             testset.seed_base + ci * testset.channel_seed_stride + si)
-            for ci, channel in enumerate(testset.channels) for si, snr in enumerate(testset.snr_db)}
+    grid = testset_coordinates(testset)
     selected = select_points(grid, points)
     frames, batch_size = testset.frames_per_point, testset.batch_size
     shard_size = _shard_size(testset.shard_frames, batch_size)

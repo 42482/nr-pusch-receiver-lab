@@ -20,7 +20,8 @@ from ..data.schema import ObservationBatch
 from ..paths import output_path
 from ..provenance import collect
 from ..receivers.registry import RECEIVER_REFERENCES, ROUND_DIAGNOSTIC_KINDS, ReceiverSpec as ReceiverSpec
-from ..receivers.registry import build_receiver, check_receiver_layout, parse_receiver as parse_receiver
+from ..receivers.registry import (build_pilot_override_receiver, build_receiver, check_receiver_layout,
+                                  parse_receiver as parse_receiver)
 from ..runtime import resolve_device, seed_all
 
 BATCH_SIZE = 16
@@ -480,6 +481,12 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
         check_receiver_layout(spec.kind, layout.get("layout_version", 1),
                               num_tx=layout.get("num_tx", 1), num_rx_ant=layout.get("num_rx_ant", 1), mcs_index=mcs_index)
         record = {"kind": spec.kind, "reference": spec.reference}
+        if spec.pilot_override:
+            if not multi_user:
+                raise ValueError("pilot_override requires a v2 dataset")
+            pilot_source = Path(spec.pilot_source).resolve()
+            output_path(output, pilot_source)
+            record["pilot_source"] = str(pilot_source)
         options = spec.detector_options(V2_MCS[mcs_index].qm if multi_user else 2, layout.get("num_tx", 1))
         detector_options[spec.name] = options
         explicit_options = any(getattr(spec, key) is not None for key in options)
@@ -532,7 +539,7 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
                 "receivers": {name: {key: record[key] for key in (
                     "kind", "sha256", "ce", "det", "stats_sha256", "perfect_csi", "variant",
                     "iterations", "iteration", "trajectory", "k", "l", "beta", "microbatch", "re_chunk",
-                    "candidate_chunk", "nrx_training") if key in record}
+                    "candidate_chunk", "nrx_training", "pilot_source") if key in record}
                               for name, record in records.items()},
                 "receiver_order": list(records), "evaluation": asdict(rule), "columns": columns,
                 "points": [list(point) for point in selected], "source_hashes": hashes, **layout}
@@ -586,6 +593,11 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
             elif spec.kind == "turbo":
                 receivers[spec.name] = build_receiver(spec.kind, components, variant=spec.variant,
                                                       iterations=spec.iterations)
+            elif spec.pilot_override:
+                receiver = build_pilot_override_receiver(spec, sources[spec.name], record["sha256"],
+                                                         config, components, device, hashes)
+                receivers[spec.name] = receiver
+                record["pilot_override"] = receiver.checkpoint_provenance["pilot_override"]
             elif spec.kind != "nrx":
                 receivers[spec.name] = build_receiver(spec.kind, components, checkpoint=sources.get(spec.name),
                                                       checkpoint_sha256=record.get("sha256"), device=device, hashes=hashes,

@@ -7,7 +7,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -138,6 +138,7 @@ class NrxMuTests(unittest.TestCase):
         from fm_receiver.data.datasets import export_training
         from fm_receiver.evaluation.paired import evaluate
         from fm_receiver.nrx import native
+        from tests import isolated_script_command
 
         config, _ = self.experiment(2)
         dataset, predictions = self.directory / "dataset", self.directory / "predictions"
@@ -161,7 +162,15 @@ class NrxMuTests(unittest.TestCase):
 
         evaluate(dataset, spec, self.directory / "eval", ROOT, device="cpu", on_result=record, per_frame=True)
         np.testing.assert_array_equal(np.concatenate(decoded), np.concatenate(truth_parts))
-        counts = native.gate_counts(ROOT, dataset, predictions, self.directory, ue_table=manifest["ue_table"])
+        run = subprocess.run
+
+        def run_checkout_evaluator(command, **kwargs):
+            _, isolated, script, *args = command
+            self.assertEqual((isolated, Path(script)), ("-I", ROOT / "scripts/evaluate.py"))
+            return run(isolated_script_command(script, *args), **kwargs)
+
+        with patch.object(native.subprocess, "run", side_effect=run_checkout_evaluator):
+            counts = native.gate_counts(ROOT, dataset, predictions, self.directory, ue_table=manifest["ue_table"])
         self.assertEqual([counts["total_blocks"], *[ue["total_blocks"] for ue in counts["per_ue"]]], [128, 64, 64])
         gate = counts | {"per_ue": [ue | {"mapper_ber": .001} for ue in counts["per_ue"]]}
         threshold = {"frames": 64, "mapper_ber_max": .001}

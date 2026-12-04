@@ -43,6 +43,11 @@ class NeuralReceiverNetwork(nn.Module):
             no = no.reshape(len(observation.y), 1, 1)
         return self.components.receiver.channel_estimator(observation.y, no)
 
+    def _outer_channel_estimate(self, observation):
+        if self.outer.config.input_features == "ls":
+            return self._pilot_ls(observation)
+        return None, None
+
     def front_llr(self, observation):
         """Return mapper LLR, channel estimate and estimation error variance."""
         if self.md is not None:
@@ -52,7 +57,7 @@ class NeuralReceiverNetwork(nn.Module):
                 return soft_detect(self.components, observation)
         if self.feedback_rounds:
             raise ValueError("Use turbo_rounds for a feedback-enabled network")
-        h, err = self._pilot_ls(observation)
+        h, err = self._outer_channel_estimate(observation)
         return self.outer(observation, h), h, err
 
     @torch.no_grad()

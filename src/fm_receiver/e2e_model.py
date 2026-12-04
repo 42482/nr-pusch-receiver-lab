@@ -21,7 +21,9 @@ class E2EModel:
     def receiver(self):
         return self.components.receiver
 
-    def generate(self, batch_size: int, scenario: str, snr_db: float | None = None, *, data_seed=None):
+    def generate(self, batch_size: int, scenario: str, snr_db: float | None = None, *,
+                 data_seed=None, capture_noise=False):
+        """Generate frames. With capture_noise, return the v2 noise samples before addition."""
         adapter = self.components.adapter
         frame_seeds = None
         if adapter.layout_version == 2:
@@ -39,7 +41,8 @@ class E2EModel:
                                      device=self.device, dtype=torch.float32)
         x, mapper_bits = adapter.transmit(bits)
         y, no, noise = self.channel(x, scenario, snr_db,
-                                     self.config.link_check.receiver_noise_floor, frame_seeds=frame_seeds)
+                                     self.config.link_check.receiver_noise_floor, frame_seeds=frame_seeds,
+                                     capture_noise=capture_noise)
         frame_ids = torch.arange(self.next_frame_id, self.next_frame_id + batch_size)
         self.next_frame_id += batch_size
         observation = ObservationBatch(frame_ids, y, no, adapter.layout_id)

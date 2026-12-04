@@ -20,7 +20,10 @@ def main():
     parser.add_argument("--device")
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--resume", action="store_true")
+    recovery = parser.add_mutually_exclusive_group()
+    recovery.add_argument("--resume", action="store_true")
+    recovery.add_argument("--extend-from", type=Path, metavar="LAST_PT",
+                          help="Extend a completed B1 v2 run, using its sibling manifest and resolved configuration")
     parser.add_argument("--allow-source-change", action="store_true")
     parser.add_argument("--overfit", action="store_true")
     parser.add_argument("--init", action="append", default=[], metavar="NETWORK=PATH_OR_@REGISTRY/NAME",
@@ -59,7 +62,8 @@ def main():
     experiment = replace(experiment, link=replace(experiment.link, runtime=runtime))
     result = train(experiment, device, options, args.output, root, args.resume,
                    allow_source_change=args.allow_source_change, init=init, config_files=config_files,
-                   artifact_root=args.artifact_root.resolve() if args.artifact_root else None)
+                   artifact_root=args.artifact_root.resolve() if args.artifact_root else None,
+                   extend_from=args.extend_from)
     return 0 if result["status"] in ("completed", "early_stopped") else 2
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify M5 training artifacts or a C2 B1 artifact for one topology and seed."""
+"""Verify training artifacts for an experiment, M5 or C2."""
 
 import argparse
 from pathlib import Path
@@ -16,14 +16,28 @@ def main():
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--nrx", type=Path)
     selection.add_argument("--b1-c2", choices=("mob", "turbo"))
-    parser.add_argument("--topology", required=True, choices=("u1r4", "u2r4"))
-    parser.add_argument("--seed", required=True, type=int, choices=(42, 43))
+    selection.add_argument("--experiment", type=Path)
+    parser.add_argument("--steps", type=int, help="Expected final step for --experiment")
+    parser.add_argument("--stage", default="outer", help="Training stage for --experiment")
+    parser.add_argument("--topology", choices=("u1r4", "u2r4"))
+    parser.add_argument("--seed", required=True, type=int)
     parser.add_argument("--mcs", type=int, choices=(9, 16, 22), default=9)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
+    if args.experiment is None and (args.topology is None or args.seed not in (42, 43)):
+        parser.error("M5 and C2 checks require --topology and --seed 42 or 43")
     try:
-        if args.b1_c2:
+        if args.experiment:
+            from fm_receiver.config import load_experiment
+            from fm_receiver.training.verification import check_experiment_training
+
+            if args.steps is None or args.smoke:
+                parser.error("--experiment requires --steps and a formal run")
+            output = output_path(args.output, args.b1)
+            experiment, _ = load_experiment(args.experiment)
+            manifest = check_experiment_training(args.b1, experiment, args.stage, args.seed, args.steps)
+        elif args.b1_c2:
             from fm_receiver.training.c2 import check_c2_training
 
             if args.mcs != 9:
@@ -40,7 +54,7 @@ def main():
                 if shards.sha256(history) != manifest["validation_history_sha256"]:
                     raise ValueError("Copied C2 validation history SHA256 differs")
             shards.write_json(output / "manifest.json", manifest)
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
         parser.error(str(exc))
 
 

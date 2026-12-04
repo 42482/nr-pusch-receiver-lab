@@ -211,6 +211,7 @@ def load_experiment(path: str | Path, *, for_dataset_export=False) -> tuple[Expe
     model = parse_model_config(_table(raw.get("model", {}), {"outer", "inner"}, "model"))
     if model.outer is None or (model.inner is not None) != (receiver.kind == "b2"):
         raise ValueError("b1 requires model.outer and b2 requires model.outer and model.inner")
+    model.outer.validate(layout_version=link.system.layout_version)
     if link.system.layout_version == 2 and model.outer.chest_readout:
         raise ValueError("chest_readout is unsupported for B1 layout_version=2")
     if (bool(model.outer.feedback_rounds) != (receiver.kind == "b1-turbo")

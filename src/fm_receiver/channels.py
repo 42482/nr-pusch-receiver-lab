@@ -128,16 +128,19 @@ class SoftwareChannel:
             self.mu_h = torch.tensor([[roots[(r * u) % antennas] for u in range(users)]
                                       for r in range(antennas)], dtype=torch.complex64, device=device)
 
-    def __call__(self, x, scenario: str, snr_db: float | None, receiver_noise_floor: float, *, frame_seeds=None):
+    def __call__(self, x, scenario: str, snr_db: float | None, receiver_noise_floor: float, *,
+                 frame_seeds=None, capture_noise=False):
         self.last_h = None
         self.last_speed_mps = None
         if self.layout_version == 2:
             if frame_seeds is not None:
-                return self._apply_mu(x, scenario, snr_db, receiver_noise_floor, frame_seeds)
+                return self._apply_mu(x, scenario, snr_db, receiver_noise_floor, frame_seeds, capture_noise)
             seeds = mu_frame_seeds(self.seed, self.next_frame_id, len(x))
-            result = self._apply_mu(x, scenario, snr_db, receiver_noise_floor, seeds)
+            result = self._apply_mu(x, scenario, snr_db, receiver_noise_floor, seeds, capture_noise)
             self.next_frame_id += len(x)
             return result
+        if capture_noise:
+            raise ValueError("Pre-addition noise capture requires layout_version=2")
         if scenario == "passthrough":
             return x.clone(), torch.tensor(receiver_noise_floor, device=self.device), torch.zeros_like(x)
         if scenario not in ("awgn", "tdl-a") or snr_db is None:
@@ -204,7 +207,7 @@ class SoftwareChannel:
         channels, self.diagnostics = self.mu_tdl[scenario]
         return channels
 
-    def _apply_mu(self, x, scenario, snr_db, receiver_noise_floor, frame_seeds):
+    def _apply_mu(self, x, scenario, snr_db, receiver_noise_floor, frame_seeds, capture_noise):
         self.diagnostics = {}
         rg = self.resource_grid
         shape = (rg.num_tx, 1, rg.num_ofdm_symbols, rg.fft_size)
@@ -254,5 +257,6 @@ class SoftwareChannel:
             self.mu_rng.manual_seed((seed + 1) % 2**64)
             noise.append(complex_normal(clean.shape[1:], var=variance, precision="single",
                                         device=self.device, generator=self.mu_rng))
-        y = clean + torch.stack(noise)
-        return y, no, y - clean
+        samples = torch.stack(noise)
+        y = clean + samples
+        return y, no, samples if capture_noise else y - clean

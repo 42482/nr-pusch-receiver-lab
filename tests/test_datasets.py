@@ -65,9 +65,9 @@ class ShardTests(unittest.TestCase):
                 shards.observations(obs_path, layout, "test")
 
     def test_shards_import_loads_neither_framework(self):
-        code = ("import sys; import fm_receiver.data.shards; "
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import fm_receiver.data.shards; "
                 "assert not any(k.split('.')[0] in ('torch', 'tensorflow') for k in sys.modules)")
-        subprocess.run([sys.executable, "-I", "-c", code], check=True)
+        subprocess.run([sys.executable, "-I", "-B", "-c", code, str(ROOT / "src")], check=True)
 
     def test_unexpected_npz_fields_are_rejected_before_loading_arrays(self):
         with tempfile.TemporaryDirectory() as temporary:

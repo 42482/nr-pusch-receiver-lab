@@ -250,14 +250,17 @@ class OuterModelConfig:
     # Extra readout of the channel on every RE, supervised by the true channel during training only.
     chest_readout: bool = False
     feedback_rounds: int = 0
+    input_features: str = "ls"
 
     def to_dict(self):
         result = asdict(self)
         if not self.feedback_rounds:
             del result["feedback_rounds"]
+        if self.input_features == "ls":
+            del result["input_features"]
         return result
 
-    def validate(self):
+    def validate(self, *, layout_version=None):
         _validate_transformer(self)
         if (not self.embed_channels or min(self.embed_channels) <= 0
                 or self.embed_channels[-1] != self.d_model):
@@ -267,6 +270,10 @@ class OuterModelConfig:
         if (type(self.feedback_rounds) is not int or self.feedback_rounds not in (0, B1_TURBO_ROUNDS)
                 or self.feedback_rounds and (self.chest_readout or self.dropout)):
             raise ValueError("B1-turbo requires three rounds, zero dropout and no channel readout")
+        if self.input_features not in ("ls", "cdm-ls", "raw-ls", "pilot-symbols", "y-only"):
+            raise ValueError(f"Unknown outer input_features: {self.input_features!r}")
+        if self.input_features != "ls" and (layout_version not in (None, 2) or self.feedback_rounds):
+            raise ValueError("Non-default input_features require layout_version=2 and no feedback_rounds")
         return self
 
 

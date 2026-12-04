@@ -3,7 +3,6 @@
 from dataclasses import replace
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import unittest
 
@@ -12,6 +11,8 @@ from fm_receiver.data import shards
 from fm_receiver.data.datasets import export_training
 from fm_receiver.evaluation.oracle import check_dataset
 from fm_receiver.runtime import prepare_cache
+
+from . import isolated_script_command
 
 ROOT = Path(__file__).resolve().parents[1]
 prepare_cache(ROOT)
@@ -32,9 +33,9 @@ class DatasetOracleTests(unittest.TestCase):
 
     def test_check_dataset_cli_runs_oracle_on_every_shard(self):
         self.output.mkdir()
-        subprocess.run([sys.executable, "-I", str(ROOT / "scripts/check_dataset.py"),
-                        "--dataset", str(self.directory), "--oracle", "--device", "cpu",
-                        "--output", str(self.output)], check=True, cwd=ROOT)
+        subprocess.run(isolated_script_command(ROOT / "scripts/check_dataset.py",
+                     "--dataset", self.directory, "--oracle", "--device", "cpu", "--output", self.output),
+                       check=True, cwd=ROOT)
         result = shards.read_json(self.output / "manifest.json")
         self.assertEqual((result["status"], result["shards"], result["total_blocks"]), ("completed", 3, 12))
         self.assertEqual([result[key] for key in ("bit_errors", "block_errors", "crc_failures")], [0, 0, 0])

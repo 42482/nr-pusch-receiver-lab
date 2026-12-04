@@ -7,12 +7,13 @@ import re
 
 from ..config.schema import (B1_TURBO_ROUNDS, MdModelConfig, require_b1_layout, require_legacy_layout,
                              require_md_layout, require_nrx_layout)
+from ..config import load_experiment
 from ..decoders.tb import bp20_contract
 from ..models.gecct import GroupedECCT
 from ..models.md import MdReceiver
 from ..models.outer import OuterTransformer, feedback_contract
 from ..provenance import source_hashes
-from ..sionna_adapter import CodingAdapter
+from ..sionna_adapter import CodingAdapter, verify_slot_override
 from ..training.checkpoint import checkpoint_model_config, checkpoint_source_changes, read_checkpoint
 from ..training.stages import STAGES
 from .neural import NeuralReceiver, NeuralReceiverNetwork
@@ -83,8 +84,21 @@ class ReceiverSpec:
     microbatch: int | None = None
     re_chunk: int | None = None
     candidate_chunk: int | None = None
+    pilot_override: bool = False
+    pilot_source: str | Path | None = None
 
     def __post_init__(self):
+        if type(self.pilot_override) is not bool:
+            raise ValueError("pilot_override must be true or false")
+        if self.pilot_override:
+            if (self.kind != "b1" or not self.reference or not self.pilot_source
+                    or (self.checkpoint_sha256 is None and not str(self.reference).startswith("@"))):
+                raise ValueError("pilot_override requires B1, pilot_source and a checkpoint with a verified SHA256")
+        elif self.pilot_source is not None:
+            raise ValueError("pilot_source requires pilot_override=true")
+        if self.kind == "b1" and self.checkpoint_sha256 is not None and (
+                not isinstance(self.checkpoint_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", self.checkpoint_sha256)):
+            raise ValueError("checkpoint_sha256 must be a lowercase SHA256 digest")
         for name in ("k", "l", "microbatch", "re_chunk", "candidate_chunk"):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value < 1):
@@ -153,9 +167,10 @@ def parse_receiver(value):
     kind, separator, options = description.partition(":")
     if not sep or not name or not re.fullmatch(r"[\w.-]+", name) or kind not in RECEIVER_REFERENCES:
         raise ValueError(f"Expected receiver NAME=KIND[:key=value,...]: {value}")
-    if kind in ("classical", "md", "turbo", "kbest", "ep"):
+    if kind in ("b1", "classical", "md", "turbo", "kbest", "ep"):
         chunks = ("microbatch", "re_chunk")
-        allowed = {"classical": ("ce", "det", "stats", "stats_sha256", "k", "candidate_chunk", *chunks),
+        allowed = {"b1": ("checkpoint", "checkpoint_sha256", "pilot_override", "pilot_source"),
+                   "classical": ("ce", "det", "stats", "stats_sha256", "k", "candidate_chunk", *chunks),
                    "md": ("variant", "det", "checkpoint", "checkpoint_sha256", "k"),
                    "turbo": ("variant", "iterations"), "kbest": ("k", *chunks), "ep": ("l", "beta", *chunks)}[kind]
         parsed = {}
@@ -166,6 +181,12 @@ def parse_receiver(value):
             parsed[key] = option
         if "checkpoint" in parsed:
             parsed["reference"] = parsed.pop("checkpoint")
+        if kind == "b1" and "reference" not in parsed:
+            raise ValueError("Receiver b1 requires checkpoint=value")
+        if "pilot_override" in parsed:
+            if parsed["pilot_override"] not in ("true", "false"):
+                raise ValueError("pilot_override must be true or false")
+            parsed["pilot_override"] = parsed["pilot_override"] == "true"
         if "iterations" in parsed:
             if parsed["iterations"] != str(ITERATIONS):
                 raise ValueError("Turbo receivers require iterations=4")
@@ -208,6 +229,10 @@ def load_networks(checkpoint_path, components, codec, device, *, hashes=None, sh
                                    bp_contract=bp20_contract(), sha256=sha256)
     else:
         value, _ = read_checkpoint(checkpoint_path, device, adapter.layout_id, codec.layout_id, sha256=sha256)
+    return _network_from_checkpoint(value, components, codec, device, hashes)
+
+
+def _network_from_checkpoint(value, components, codec, device, hashes):
     config = checkpoint_model_config(value)
     outer, inner = None, None
     if config.outer is not None:
@@ -226,6 +251,27 @@ def load_networks(checkpoint_path, components, codec, device, *, hashes=None, sh
     if network.feedback_rounds:
         source["feedback_contract"] = feedback_contract(config.outer)
     return network, source
+
+
+def build_pilot_override_receiver(spec, checkpoint, checkpoint_sha256, target_link, components, device, hashes):
+    """Load verified source weights for paired evaluation on a different v2 slot."""
+    from ..builders import build_pusch
+
+    if (not spec.pilot_override or components.adapter.layout_version != 2 or not checkpoint_sha256
+            or spec.checkpoint_sha256 not in (None, checkpoint_sha256)):
+        raise ValueError("pilot_override requires B1 v2 evaluation and a verified checkpoint SHA256")
+    experiment, _ = load_experiment(spec.pilot_source)
+    if experiment.receiver.kind != "b1" or experiment.link.system.layout_version != 2:
+        raise ValueError("pilot_source must be the original B1 v2 training experiment")
+    source_adapter = build_pusch(experiment.link, device).adapter
+    state, digest = read_checkpoint(checkpoint, device, source_adapter.layout_id,
+                                    bp_contract=bp20_contract(), sha256=checkpoint_sha256)
+    config = checkpoint_model_config(state)
+    if config.outer != experiment.model.outer or config.outer.feedback_rounds:
+        raise ValueError("Checkpoint model configuration differs from the original B1 experiment")
+    override = verify_slot_override(experiment.link, source_adapter, target_link, components.adapter)
+    network, provenance = _network_from_checkpoint(state, components, None, device, hashes)
+    return NeuralReceiver(network, provenance | {"pilot_override": override | {"source_checkpoint_sha256": digest}})
 
 
 def build_receiver(kind, components, codec=None, *, checkpoint=None, device=None,
