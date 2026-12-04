@@ -141,7 +141,7 @@ class MuEvaluation:
     invariant_flags: dict
 
 
-def load_mu_evaluation(directory, *, invariant_receivers=()):
+def load_mu_evaluation(directory, *, invariant_receivers=(), retain_all=False):
     """Validate one paired evaluation and retain detailed flags for the requested receivers."""
     from .paired import mu_layout, read_per_frame, validate_mu_point
     from ..data.shards import read_json
@@ -159,6 +159,8 @@ def load_mu_evaluation(directory, *, invariant_receivers=()):
     names = identity["receiver_order"]
     if not names or len(set(names)) != len(names) or set(names) != manifest["receivers"].keys():
         raise ValueError("Evaluation receiver identity differs")
+    if retain_all:
+        invariant_receivers = names
 
     def point(entry):
         channel, snr = entry["channel"], entry["snr_db"]
@@ -218,6 +220,59 @@ def load_mu_evaluations(evaluations, *, invariant_receivers=()):
         if invariant_receivers and run is not reference:
             _check_invariant_receivers(reference, run, key, invariant_receivers)
     return runs
+
+
+def merge_mu_evaluation_groups(dataset, evaluations):
+    """Join disjoint receiver groups on the same fixed, ordered dataset frames."""
+    from ..data import shards
+    from .paired import read_round_diagnostics
+
+    if not evaluations:
+        raise ValueError("Provide at least one evaluation group")
+    dataset = Path(dataset)
+    metadata = shards.read_manifest(dataset)
+    digest = shards.sha256(dataset / "manifest.json")
+    layout = {key: metadata[key] for key in shards.MU_LAYOUT_FIELDS}
+    pusch = shards.pusch_identity(metadata["layout"])
+    starts = {(entry["channel"], entry["snr_db"]): entry["first_frame_id"] for entry in metadata["points"]}
+    sizes = defaultdict(int)
+    for shard in metadata["shards"]:
+        sizes[shard["channel"], shard["snr_db"]] += shard["frames"]
+    runs = {key: load_mu_evaluation(path, retain_all=True) for key, path in evaluations.items()}
+    reference = next(iter(runs.values()))
+    names, receivers = [], {}
+    for key, run in runs.items():
+        manifest = run.manifest
+        identity = manifest["identity"]
+        rule = manifest["evaluation"]
+        if (run.layout != layout or manifest["dataset_sha256"] != digest
+                or manifest["tb_size"] != metadata["layout"]["tb_size"]
+                or rule["stop"] != "fixed" or rule != reference.manifest["evaluation"]
+                or rule != identity["evaluation"] or identity["batch_size"] != reference.manifest["identity"]["batch_size"]
+                or manifest.get("pusch", pusch) != pusch or identity.get("pusch", pusch) != pusch
+                or list(run.points.items()) != list(reference.points.items()) or run.digests != reference.digests
+                or set(run.names).intersection(names)):
+            raise ValueError(f"Evaluation group {key} differs in layout, coverage, input digests or receiver names")
+        for point, entry in zip(run.points, manifest["per_frame"], strict=True):
+            limit = identity.get("frames_per_point", sizes[point])
+            if (point not in starts or not 0 < limit <= sizes[point] or limit != run.points[point]
+                    or not np.array_equal(run.ids[point], np.arange(starts[point], starts[point] + limit))):
+                raise ValueError(f"Evaluation group {key} frame IDs or coverage differ at {point}")
+            if any(spec["kind"] in ("b1-turbo", "turbo", "t0-2d", "oracle-data")
+                   for spec in manifest["receivers"].values()):
+                read_round_diagnostics(evaluations[key], entry, run.ids[point], layout["num_tx"])
+        names.extend(run.names)
+        receivers.update(manifest["receivers"])
+    points = reference.points
+    return MuEvaluation(
+        {"kind": "merged_paired_evaluation", "dataset_sha256": digest, "pusch": pusch,
+         "evaluation": reference.manifest["evaluation"], "tb_size": reference.manifest["tb_size"],
+         "groups": {key: str(Path(path).resolve()) for key, path in evaluations.items()}, "receivers": receivers},
+        layout, points, names, {point: [row for run in runs.values() for row in run.rows[point]] for point in points},
+        reference.ids, {point: np.concatenate([run.errors[point] for run in runs.values()]) for point in points},
+        reference.digests,
+        {point: {name: value for run in runs.values() for name, value in run.invariant_flags[point].items()}
+         for point in points})
 
 
 def _check_invariant_receivers(reference, run, seed, names):

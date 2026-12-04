@@ -19,7 +19,7 @@ from ..data.datasets import select_points
 from ..data.schema import ObservationBatch
 from ..paths import output_path
 from ..provenance import collect
-from ..receivers.registry import RECEIVER_REFERENCES, ReceiverSpec as ReceiverSpec
+from ..receivers.registry import RECEIVER_REFERENCES, ROUND_DIAGNOSTIC_KINDS, ReceiverSpec as ReceiverSpec
 from ..receivers.registry import build_receiver, check_receiver_layout, parse_receiver as parse_receiver
 from ..runtime import resolve_device, seed_all
 
@@ -28,11 +28,13 @@ _FRAME_FIELDS = {"tb_error": np.dtype(bool), "crc_ok": np.dtype(bool), "bit_erro
 _COUNTS = ("total_blocks", "total_bits", "block_errors", "bit_errors", "crc_failures")
 
 
-def _prediction_entries(path, dataset_sha256, manifest):
-    recorded = shards.read_json(path / "manifest.json")
+def _prediction_entries(path, dataset_sha256, manifest, *, recorded=None):
+    if recorded is None:
+        recorded = shards.read_json(path / "manifest.json")
     if manifest.get("layout_version") == 2:
         if any(recorded.get(key) != manifest[key] for key in shards.MU_LAYOUT_FIELDS) or (
-                "codec" in manifest["layout"] and recorded.get("pusch") != shards.pusch_identity(manifest["layout"])):
+                ("codec" in manifest["layout"] or "nrx_cycle" in recorded)
+                and recorded.get("pusch") != shards.pusch_identity(manifest["layout"])):
             raise ValueError("NRX prediction layout or ordered UE table differs")
     else:
         shards.require_legacy_manifest(recorded, "NRX predictions", "Use a v2 dataset for multi-user replay.")
@@ -360,7 +362,7 @@ def _evaluate_point(batches, device, layout_id, names, receivers, rule, digest, 
                     mapper_counts[name].update(mapper, round_result.llr)
                 if frame_arrays is not None:
                     _record_frames(frame_arrays, name, target, round_result, multi_user)
-                if diagnostic_arrays is not None and spec.kind in ("turbo", "t0-2d", "oracle-data"):
+                if diagnostic_arrays is not None and spec.kind in ROUND_DIAGNOSTIC_KINDS:
                     wrong = (target != round_result.tb_hat).any(dim=-1)
                     diagnostics = round_result.diagnostics
                     if previous is not None:
@@ -448,7 +450,7 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
         raise ValueError("Provide at least one receiver with a unique name")
     genie_names = [name for spec in specs if spec.perfect_csi for name in spec.logical_names]
     oracle_names = [spec.name for spec in specs if spec.kind == "oracle-data"]
-    round_diagnostics = any(spec.kind in ("turbo", "t0-2d", "oracle-data") for spec in specs)
+    round_diagnostics = any(spec.kind in ROUND_DIAGNOSTIC_KINDS for spec in specs)
     privileged = {}
     if genie_names:
         privileged["channel_reads"] = {"source": "channel_shards", "arms": genie_names}
@@ -489,7 +491,12 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
             sources[spec.name] = path
             record.update({key: str(path), "sha256": actual})
             if predictions:
-                replay_sources[spec.name] = (path, _prediction_entries(path, dataset_sha256, metadata))
+                prediction_manifest = shards.read_json(shards.verify_file(path, "manifest.json", actual))
+                replay_sources[spec.name] = (path, _prediction_entries(
+                    path, dataset_sha256, metadata, recorded=prediction_manifest))
+                if "nrx_cycle" in prediction_manifest:
+                    record["nrx_training"] = {key: prediction_manifest[key] for key in (
+                        "training_seed", "training_step", "checkpoint_selection", "checkpoint_identity", "nrx_cycle")}
         if spec.kind == "md":
             record.update(variant=spec.variant, det=spec.det)
             record.setdefault("sha256", None)
@@ -515,7 +522,7 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
                 "receivers": {name: {key: record[key] for key in (
                     "kind", "sha256", "ce", "det", "stats_sha256", "perfect_csi", "variant",
                     "iterations", "iteration", "trajectory", "k", "l", "beta", "microbatch", "re_chunk",
-                    "candidate_chunk") if key in record}
+                    "candidate_chunk", "nrx_training") if key in record}
                               for name, record in records.items()},
                 "receiver_order": list(records), "evaluation": asdict(rule), "columns": columns,
                 "points": [list(point) for point in selected], "source_hashes": hashes, **layout}
@@ -531,7 +538,8 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
         identity["frames_per_point"] = frames_per_point
     if per_frame:
         identity["per_frame"] = True
-    if new_mcs or profile_detectors or mapper_metrics or has_explicit_detector_options:
+    if (new_mcs or profile_detectors or mapper_metrics or has_explicit_detector_options
+            or any(spec.kind == "b1-turbo" for spec in specs)):
         identity["pusch"] = shards.pusch_identity(metadata["layout"], mcs_index=mcs_index)
     if profile_detectors:
         identity["profile_detectors"] = True

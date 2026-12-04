@@ -5,6 +5,19 @@ from torch import nn
 
 from ..config import OuterModelConfig
 from ..config.schema import require_b1_layout
+from ..decoders.tb import bp20_contract
+from ..turbo.soft_bp import LLR_MAX
+
+
+def feedback_contract(config):
+    if config is None or not config.feedback_rounds:
+        return None
+    return {"rounds": config.feedback_rounds,
+            "encoding": "unit-energy QPSK APP moments, UE-major Re(mu), Im(mu), 1-|mu|^2",
+            "first_round_data": [0, 0, 1], "all_rounds_nondata": [0, 0, 0],
+            "bce_weights": [1 / config.feedback_rounds] * config.feedback_rounds,
+            "bp": {**bp20_contract(), "output": "C1 unclipped Mapper APP", "llr_max": LLR_MAX,
+                   "cold_start": True, "detached": True}}
 
 
 class OuterTransformer(nn.Module):
@@ -16,6 +29,8 @@ class OuterTransformer(nn.Module):
         self.multi_user = adapter.layout_version == 2
         self.num_tx = adapter.num_tx
         self.qm = adapter.qm if self.multi_user else 2
+        if config.feedback_rounds and (not self.multi_user or adapter.pusch_config.tb.mcs_index != 9):
+            raise ValueError("B1-turbo requires layout_version=2 and MCS 9")
         embedding = []
         in_channels = 5 if config.noise_feature else 4
         if self.multi_user:
@@ -23,6 +38,8 @@ class OuterTransformer(nn.Module):
             if config.chest_readout:
                 raise ValueError("chest_readout is unsupported for B1 layout_version=2")
             in_channels = 2 * adapter.num_rx_ant * (1 + self.num_tx) + self.num_tx + int(config.noise_feature)
+            if config.feedback_rounds:
+                in_channels += 3 * self.num_tx
         for out_channels in config.embed_channels:
             embedding.extend((nn.Conv2d(in_channels, out_channels, config.kernel_size,
                                         padding=config.kernel_size // 2), nn.ReLU()))
@@ -49,14 +66,16 @@ class OuterTransformer(nn.Module):
         # Created only when enabled, so configurations without it keep identical parameters and RNG use.
         self.chest = nn.Linear(config.d_model, 2) if config.chest_readout else None
 
-    def forward(self, observation, h_hat, return_chest=False):
+    def forward(self, observation, h_hat, return_chest=False, *, feedback=None):
         """Mapper LLR [B,U,bits]. For v1, return_chest also returns the normalized channel and RMS scale."""
         if observation.layout_id != self.layout_id:
             raise ValueError("Outer receiver layout mismatch")
+        if (feedback is not None) != bool(self.config.feedback_rounds):
+            raise ValueError("Outer feedback tensor must match the model's feedback configuration")
         if self.multi_user:
             if return_chest:
                 raise ValueError("chest_readout is unsupported for B1 layout_version=2")
-            return self._forward_v2(observation, h_hat)
+            return self._forward_v2(observation, h_hat, feedback)
         y, h = observation.y[:, 0, 0], h_hat[:, 0, 0, 0, 0]
         scale2 = y.abs().square().mean((-2, -1), keepdim=True).clamp_min(1e-8)
         scale = scale2.sqrt()
@@ -83,7 +102,7 @@ class OuterTransformer(nn.Module):
         x = x + self.symbol_position + self.frequency_position + self.resource_embedding(self.types)
         return self.transformer(x.flatten(1, 2))
 
-    def _forward_v2(self, observation, h_hat):
+    def _forward_v2(self, observation, h_hat, feedback=None):
         y = observation.y[:, 0]
         # Flatten [R,U] with antenna as the outer axis before interleaving real and imaginary parts.
         h = h_hat[:, 0, :, :, 0].flatten(1, 2)
@@ -96,6 +115,10 @@ class OuterTransformer(nn.Module):
         if self.config.noise_feature:
             noise = (observation.no.reshape(-1, 1, 1, 1) / scale2).log10()
             features.append(noise.expand(batch, 1, symbols, carriers))
+        if feedback is not None:
+            if feedback.shape != (batch, self.num_tx, 3, symbols, carriers):
+                raise ValueError("Expected feedback [B,U,3,14,48]")
+            features.append(feedback.flatten(1, 2))
         x = self._encode(torch.cat(features, dim=1))
         # Each RE's output channels are [UE, bit]. Gather the layout's RE order independently for each UE.
         logits = self.readout(x).reshape(batch, symbols, carriers, self.num_tx, self.qm).permute(0, 3, 1, 2, 4)

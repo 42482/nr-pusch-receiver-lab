@@ -6,11 +6,35 @@ from pathlib import Path
 
 from .. import provenance
 from ..config.pusch import V2_MCS
-from ..config.schema import require_nrx_layout
+from ..config.schema import NrxCycleConfig, require_nrx_layout
 from ..data.shards import fingerprint, pusch_identity, require_legacy_manifest
 
 
 TOPOLOGY_FIELDS = ("layout_version", "num_tx", "num_rx_ant", "ue_table")
+CYCLE_PROTOCOL = "cycle-640k-v1"
+CYCLE_FRAMES = 640_000
+CYCLE_ANCHOR = 40_000
+CYCLE_TRAINING = {"steps": 200_000, "batch_size": 16, "eval_interval": 2500,
+                  "validation_frames": 4096, "patience": 20}
+
+
+def cycle_config(experiment):
+    raw = experiment.get("nrx_cycle")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or raw.get("protocol") != CYCLE_PROTOCOL:
+        raise ValueError("Unknown NRX cycle protocol")
+    try:
+        config = NrxCycleConfig(**{key: value for key, value in raw.items() if key != "protocol"}).validate()
+    except TypeError as exc:
+        raise ValueError("Invalid NRX cycle manifest bindings") from exc
+    training = experiment["training"]
+    if (tuple(experiment.get(key) for key in TOPOLOGY_FIELDS[:3]) != (2, 2, 4)
+            or tuple(training["seeds"]) != (42, 43)
+            or any(type(training[key]) is not int or training[key] != expected
+                   for key, expected in CYCLE_TRAINING.items())):
+        raise ValueError("NRX cycle requires the fixed u2r4 200k/16/2500/4096/20 protocol with seeds 42 and 43")
+    return config
 
 
 def _implementation(record):
@@ -49,6 +73,9 @@ def resolve_native_experiment(experiment, root, upstream):
                         ue_table=[asdict(ue) for ue in experiment.link.ue_table])
         if system.mcs_index != 9:
             resolved["pusch"] = pusch_identity(V2_MCS[system.mcs_index].layout, mcs_index=system.mcs_index)
+    if experiment.nrx_cycle is not None:
+        resolved["nrx_cycle"] = {"protocol": CYCLE_PROTOCOL, **asdict(experiment.nrx_cycle)}
+        cycle_config(resolved)
     # Match what the native process sees, including lists for TOML tuples.
     return json.loads(json.dumps(resolved))
 
@@ -76,6 +103,8 @@ def experiment_fingerprint(experiment):
                 if experiment.get("pusch") != expected:
                     raise ValueError("NRX descriptor PUSCH identity differs from the configured MCS")
                 value["pusch"] = expected
+        if cycle_config(experiment) is not None:
+            value["nrx_cycle"] = experiment["nrx_cycle"]
     else:
         raise ValueError("Unsupported native NRX experiment format")
     return fingerprint(value)

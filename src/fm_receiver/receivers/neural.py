@@ -7,6 +7,9 @@ from torch.nn import functional as F
 from ..config.schema import require_legacy_layout
 from ..data.schema import ObservationBatch, ReceiverResult
 from ..sionna_adapter import soft_detect
+from ..turbo.receiver import SoftReceiverResult
+from ..turbo.soft_bp import LLR_MAX, SoftBPDecoder
+from ..turbo.symbols import mapper_llr_to_symbols
 from .baseline import require_finite, validate_output
 
 
@@ -28,19 +31,65 @@ class NeuralReceiverNetwork(nn.Module):
         # Set by the trainer for the outer/joint stages; 0 keeps the original Mapper-BCE objective.
         self.chest_loss_weight = 0.0
         self.last_chest_mse = None
+        self.feedback_rounds = outer.config.feedback_rounds if outer is not None else 0
+        # This decoder is fixed PHY state on the encoder device, outside the trainable module tree.
+        if self.feedback_rounds:
+            object.__setattr__(self, "feedback_bp", SoftBPDecoder(components.adapter))
+
+    @torch.no_grad()
+    def _pilot_ls(self, observation):
+        no = observation.no
+        if self.components.adapter.layout_version == 2 and no.ndim:
+            no = no.reshape(len(observation.y), 1, 1)
+        return self.components.receiver.channel_estimator(observation.y, no)
 
     def front_llr(self, observation):
         """Return mapper LLR, channel estimate and estimation error variance."""
         if self.md is not None:
             return self.md(observation)
-        with torch.no_grad():
-            if self.front == "soft_detection":
+        if self.front == "soft_detection":
+            with torch.no_grad():
                 return soft_detect(self.components, observation)
-            no = observation.no
-            if self.components.adapter.layout_version == 2 and no.ndim:
-                no = no.reshape(len(observation.y), 1, 1)
-            h, err = self.components.receiver.channel_estimator(observation.y, no)
+        if self.feedback_rounds:
+            raise ValueError("Use turbo_rounds for a feedback-enabled network")
+        h, err = self._pilot_ls(observation)
         return self.outer(observation, h), h, err
+
+    @torch.no_grad()
+    def feedback_features(self, mapper_app):
+        mean, variance = mapper_llr_to_symbols(mapper_app.detach(), self.components.adapter)
+        return torch.stack((mean.real, mean.imag, variance), dim=2)
+
+    def turbo_rounds(self, observation, *, decode=False, neutral_feedback=False):
+        """Yield a round at a time so training can free its activations before the next forward."""
+        if not self.feedback_rounds:
+            raise ValueError("turbo_rounds requires a feedback-enabled network")
+        self._check_observation(observation)
+        h, err = self._pilot_ls(observation)
+        adapter = self.components.adapter
+        neutral = self.feedback_features(observation.y.real.new_zeros(
+            len(observation.y), adapter.num_tx, adapter.encoder.n))
+        feedback = neutral
+        for index in range(self.feedback_rounds):
+            llr = self.outer(observation, h, feedback=feedback)
+            result = None
+            if decode:
+                require_finite("neural LLR", llr)
+                bits, crc, app = self.feedback_bp.decode_round(llr)
+                require_finite("neural APP", app)
+                validate_output(bits, crc, llr, len(observation.y), adapter.num_tx,
+                                adapter.encoder.k, adapter.encoder.n)
+                diagnostics = {
+                    "input_saturation_rate": (llr.abs() >= LLR_MAX).float().mean(dim=-1),
+                    "app_saturation_rate": (app.abs() >= LLR_MAX).float().mean(dim=-1),
+                    "feedback_finite": feedback.isfinite().flatten(2).all(dim=-1),
+                    "feedback_mean_power": feedback[:, :, :2].square().sum(dim=2).mean(dim=(-2, -1)),
+                }
+                result = SoftReceiverResult(bits, crc, llr, h, err, app=app, diagnostics=diagnostics)
+            yield llr, result
+            if index + 1 < self.feedback_rounds and not neutral_feedback:
+                app = result.app if decode else self.feedback_bp.decode_app(llr.detach())
+                feedback = self.feedback_features(app)
 
     def inner_output(self, code_llr):
         """Return corrected code LLR and error logits for a neural decoder."""
@@ -93,14 +142,19 @@ class NeuralReceiverNetwork(nn.Module):
         mapper_errors = errors.sum(dim=(0, 2)) if track_ues else int(errors.sum())
         return loss, bit_loss, mapper_errors, output
 
-    def forward(self, observation: ObservationBatch) -> ReceiverResult:
-        adapter = self.components.adapter
-        if observation.layout_id != adapter.layout_id:
+    def _check_observation(self, observation):
+        if observation.layout_id != self.components.adapter.layout_id:
             raise ValueError("Neural receiver layout mismatch")
         require_finite("Y", observation.y)
         require_finite("noise", observation.no)
         if not bool((observation.no > 0).all()):
             raise ValueError("Noise variance must be positive")
+
+    def forward(self, observation: ObservationBatch) -> ReceiverResult | tuple[SoftReceiverResult, ...]:
+        if self.feedback_rounds:
+            return tuple(result for _, result in self.turbo_rounds(observation, decode=True))
+        adapter = self.components.adapter
+        self._check_observation(observation)
         llr, h, err = self.front_llr(observation)
         if self.md is not None:
             require_finite("MD h_hat", h)
@@ -120,5 +174,5 @@ class NeuralReceiver:
         self.network = network
         self.checkpoint_provenance = checkpoint_provenance
 
-    def __call__(self, observation: ObservationBatch) -> ReceiverResult:
+    def __call__(self, observation: ObservationBatch) -> ReceiverResult | tuple[SoftReceiverResult, ...]:
         return self.network(observation)

@@ -9,7 +9,7 @@ from .profiles import validate_profile
 from .schema import (
     BaselineConfig, DMRSConfig, DataConfig, EvaluationConfig, Experiment, ExperimentDataConfig,
     ExperimentEvaluationConfig, InnerModelConfig, LinkCheckConfig, LinkConfig, MdModelConfig, ModelConfig, NrxModelConfig,
-    NrxSourceConfig, OuterModelConfig, OverfitConfig, ReceiverConfig, RuntimeConfig, SamplesConfig,
+    NrxCycleConfig, NrxSourceConfig, OuterModelConfig, OverfitConfig, ReceiverConfig, RuntimeConfig, SamplesConfig,
     StageConfig, SystemConfig, TDLConfig, TestsetConfig, TrainingConfig, require_b1_layout, require_legacy_layout,
     require_md_layout, require_nrx_layout,
 )
@@ -163,13 +163,14 @@ def _nrx_experiment(raw, label, link, receiver):
         evaluation = _section(ExperimentEvaluationConfig, raw.get("evaluation", {}))
         if not evaluation.testset.strip() or Path(evaluation.testset).is_absolute():
             raise ValueError("evaluation.testset must be a relative path")
-    return Experiment(label, link, receiver, model, training, source, data, evaluation)
+    cycle = _section(NrxCycleConfig, raw["nrx_cycle"]).validate() if "nrx_cycle" in raw else None
+    return Experiment(label, link, receiver, model, training, source, data, evaluation, cycle)
 
 
 def load_experiment(path: str | Path, *, for_dataset_export=False) -> tuple[Experiment, tuple[Path, ...]]:
     """Load the experiment and the system it references."""
     path = _toml_path(path)
-    nrx_sections = {"source", "data", "evaluation"}
+    nrx_sections = {"source", "data", "evaluation", "nrx_cycle"}
     raw = _table(_read(path), {"label", "system", "receiver", "model", "training", "runtime"} | nrx_sections,
                  "experiment file")
     label = _value(raw.get("label"), str, "label")
@@ -200,7 +201,7 @@ def load_experiment(path: str | Path, *, for_dataset_export=False) -> tuple[Expe
         if (training.weight_decay, training.gradient_clip) != (0., 1.):
             raise ValueError("MD training requires weight_decay=0 and gradient_clip=1")
         return Experiment(label, link, receiver, model, training), (path, source)
-    if receiver.kind not in ("b1", "b2"):
+    if receiver.kind not in ("b1", "b1-turbo", "b2"):
         raise ValueError(f"Unknown receiver kind: {receiver.kind!r}")
     if receiver.kind == "b2":
         require_legacy_layout(link.system.layout_version, "B2/G-ECCT (decoder and joint)",
@@ -212,7 +213,10 @@ def load_experiment(path: str | Path, *, for_dataset_export=False) -> tuple[Expe
         raise ValueError("b1 requires model.outer and b2 requires model.outer and model.inner")
     if link.system.layout_version == 2 and model.outer.chest_readout:
         raise ValueError("chest_readout is unsupported for B1 layout_version=2")
-    stages = {"outer"} if receiver.kind == "b1" else {"decoder", "joint"}
+    if (bool(model.outer.feedback_rounds) != (receiver.kind == "b1-turbo")
+            or model.outer.feedback_rounds and (link.system.layout_version, link.system.mcs_index) != (2, 9)):
+        raise ValueError("Feedback requires receiver.kind=b1-turbo, layout_version=2 and MCS 9")
+    stages = {"outer"} if receiver.kind in ("b1", "b1-turbo") else {"decoder", "joint"}
     training = _training(raw.get("training"), stages)
     return Experiment(label, link, receiver, model, training), (path, source)
 

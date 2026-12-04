@@ -2,12 +2,15 @@
 
 from dataclasses import asdict, dataclass, field, replace
 import math
+import re
 
 from .pusch import V2_MCS
 
 
 LEGACY_CHANNELS = ("awgn", "tdl-a")
-CHANNELS = (*LEGACY_CHANNELS, "double-tdl", "tdl-c300")
+MOBILITY_CHANNELS = ("tdl-a-mob", "tdl-a-fast")
+CHANNELS = (*LEGACY_CHANNELS, "double-tdl", "tdl-c300", *MOBILITY_CHANNELS)
+B1_TURBO_ROUNDS = 3
 
 
 @dataclass(frozen=True)
@@ -246,6 +249,13 @@ class OuterModelConfig:
     noise_feature: bool = True
     # Extra readout of the channel on every RE, supervised by the true channel during training only.
     chest_readout: bool = False
+    feedback_rounds: int = 0
+
+    def to_dict(self):
+        result = asdict(self)
+        if not self.feedback_rounds:
+            del result["feedback_rounds"]
+        return result
 
     def validate(self):
         _validate_transformer(self)
@@ -254,6 +264,9 @@ class OuterModelConfig:
             raise ValueError("Outer embedding channels must be positive and end at d_model")
         if self.kernel_size < 1 or self.kernel_size % 2 == 0:
             raise ValueError("Outer embedding kernel_size must be positive and odd")
+        if (type(self.feedback_rounds) is not int or self.feedback_rounds not in (0, B1_TURBO_ROUNDS)
+                or self.feedback_rounds and (self.chest_readout or self.dropout)):
+            raise ValueError("B1-turbo requires three rounds, zero dropout and no channel readout")
         return self
 
 
@@ -425,6 +438,19 @@ class NrxSourceConfig:
 
 
 @dataclass(frozen=True)
+class NrxCycleConfig:
+    train_42_sha256: str
+    train_43_sha256: str
+    validation_sha256: str
+
+    def validate(self):
+        hashes = tuple(asdict(self).values())
+        if len(set(hashes)) != len(hashes) or any(not re.fullmatch(r"[0-9a-f]{64}", value) for value in hashes):
+            raise ValueError("NRX cycle requires distinct SHA256 digests for two training manifests and shared validation")
+        return self
+
+
+@dataclass(frozen=True)
 class ExperimentDataConfig:
     shard_frames: int
 
@@ -444,10 +470,15 @@ class Experiment:
     source: NrxSourceConfig | None = None
     data: ExperimentDataConfig | None = None
     evaluation: ExperimentEvaluationConfig | None = None
+    nrx_cycle: NrxCycleConfig | None = None
 
     def to_dict(self):
         value = asdict(self)
         value["link"] = self.link.to_dict()
+        if self.model.outer is not None:
+            value["model"]["outer"] = self.model.outer.to_dict()
+        if self.nrx_cycle is None:
+            del value["nrx_cycle"]
         if self.model.md is None:
             value["model"].pop("md")
         if self.receiver.kind != "nrx":

@@ -5,11 +5,12 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 
-from ..config.schema import MdModelConfig, require_b1_layout, require_legacy_layout, require_md_layout, require_nrx_layout
+from ..config.schema import (B1_TURBO_ROUNDS, MdModelConfig, require_b1_layout, require_legacy_layout,
+                             require_md_layout, require_nrx_layout)
 from ..decoders.tb import bp20_contract
 from ..models.gecct import GroupedECCT
 from ..models.md import MdReceiver
-from ..models.outer import OuterTransformer
+from ..models.outer import OuterTransformer, feedback_contract
 from ..provenance import source_hashes
 from ..sionna_adapter import CodingAdapter
 from ..training.checkpoint import checkpoint_model_config, checkpoint_source_changes, read_checkpoint
@@ -20,13 +21,14 @@ from .nrx import NrxReplayReceiver
 from ..turbo.receiver import ITERATIONS, VARIANTS
 
 
-_NEURAL_STAGES = {"b1": "outer", "b2": "joint", "decoder": "decoder"}
+_NEURAL_STAGES = {"b1": "outer", "b1-turbo": "outer", "b2": "joint", "decoder": "decoder"}
 _LAYOUT_SUPPORT = {
     kind: (f"{kind}/G-ECCT", "G-ECCT supports the 1T1R v1 layout only.") for kind in ("b2", "decoder")
 }
 RECEIVER_REFERENCES = {"b0": None, "kbest": None, "ep": None, "b1": "checkpoint", "b2": "checkpoint",
                        "decoder": "checkpoint", "nrx": "predictions", "classical": None, "md": "checkpoint",
-                       "turbo": None, "t0-2d": None, "oracle-data": None}
+                       "turbo": None, "t0-2d": None, "oracle-data": None, "b1-turbo": "checkpoint"}
+ROUND_DIAGNOSTIC_KINDS = ("turbo", "t0-2d", "oracle-data", "b1-turbo")
 
 
 def _validate_turbo(variant, iterations):
@@ -97,7 +99,7 @@ class ReceiverSpec:
             raise ValueError("candidate_chunk requires exhaustive-maxlog")
         if (self.microbatch is not None or self.re_chunk is not None) and self.kind not in ("classical", "kbest", "ep"):
             raise ValueError("Detector chunk options require a classical detector")
-        if self.kind != "turbo" and self.iterations is not None:
+        if self.kind not in ("turbo", "b1-turbo") and self.iterations is not None:
             raise ValueError("Iterations require kind=turbo")
         if self.kind == "classical":
             if self.reference is not None or self.checkpoint_sha256 is not None or self.variant is not None:
@@ -112,6 +114,12 @@ class ReceiverSpec:
                                                       self.stats, self.stats_sha256)):
                 raise ValueError("Turbo receivers take variant and iterations")
             _validate_turbo(self.variant, self.iterations)
+        elif self.kind == "b1-turbo":
+            if (not self.reference or self.iterations not in (None, B1_TURBO_ROUNDS)
+                    or any(option is not None for option in (self.ce, self.det, self.stats,
+                                                              self.stats_sha256, self.variant))):
+                raise ValueError("B1-turbo requires a checkpoint and three rounds")
+            object.__setattr__(self, "iterations", B1_TURBO_ROUNDS)
         elif self.kind in ("t0-2d", "oracle-data") and (self.reference is not None or self.checkpoint_sha256 is not None):
             raise ValueError(f"Receiver {self.kind} uses no checkpoint")
         elif any(option is not None for option in (self.ce, self.det, self.stats, self.stats_sha256, self.variant)):
@@ -178,7 +186,7 @@ def parse_receiver(value):
 
 
 def check_receiver_layout(kind, layout_version, *, num_tx=1, num_rx_ant=1, mcs_index=9):
-    if kind == "b1":
+    if kind in ("b1", "b1-turbo"):
         require_b1_layout(layout_version, num_tx, num_rx_ant)
     if kind == "nrx":
         require_nrx_layout(layout_version, num_tx, num_rx_ant)
@@ -186,9 +194,9 @@ def check_receiver_layout(kind, layout_version, *, num_tx=1, num_rx_ant=1, mcs_i
         require_md_layout(layout_version, num_tx, num_rx_ant)
     if kind in _LAYOUT_SUPPORT:
         require_legacy_layout(layout_version, *_LAYOUT_SUPPORT[kind])
-    if kind in ("kbest", "ep", "classical", "turbo", "t0-2d", "oracle-data") and layout_version != 2:
+    if kind in ("kbest", "ep", "classical", *ROUND_DIAGNOSTIC_KINDS) and layout_version != 2:
         raise ValueError(f"Receiver {kind} requires layout_version=2")
-    if kind in ("turbo", "t0-2d", "oracle-data") and mcs_index != 9:
+    if kind in ROUND_DIAGNOSTIC_KINDS and mcs_index != 9:
         raise ValueError(f"Receiver {kind} requires MCS 9")
 
 
@@ -214,7 +222,10 @@ def load_networks(checkpoint_path, components, codec, device, *, hashes=None, sh
     network = NeuralReceiverNetwork(components, outer, codec, inner, front=front).eval()
     if hashes is None:
         hashes = source_hashes(Path(__file__).resolve().parents[3])
-    return network, checkpoint_source_changes(value, hashes)
+    source = checkpoint_source_changes(value, hashes)
+    if network.feedback_rounds:
+        source["feedback_contract"] = feedback_contract(config.outer)
+    return network, source
 
 
 def build_receiver(kind, components, codec=None, *, checkpoint=None, device=None,
@@ -287,4 +298,6 @@ def build_receiver(kind, components, codec=None, *, checkpoint=None, device=None
     present = tuple(key for key in ("outer", "inner") if getattr(network, key) is not None)
     if present != expected:
         raise ValueError(f"Checkpoint weights do not match receiver kind {kind!r}: expected {', '.join(expected)}")
+    if bool(network.feedback_rounds) != (kind == "b1-turbo"):
+        raise ValueError(f"Checkpoint feedback configuration differs from receiver kind {kind!r}")
     return NeuralReceiver(network, source)

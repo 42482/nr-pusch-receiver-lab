@@ -34,6 +34,8 @@ def check_training_layout(experiment, stage):
         require_legacy_layout(version, f"{stage} training/G-ECCT", "G-ECCT supports the 1T1R v1 layout only.")
     elif stage == "outer":
         require_b1_layout(version, system.num_tx, system.num_rx_ant)
+        if experiment.model.outer.feedback_rounds and (version, system.mcs_index) != (2, 9):
+            raise ValueError("B1-turbo training requires layout_version=2 and MCS 9")
     elif stage == "md":
         require_md_layout(version, system.num_tx, system.num_rx_ant)
     elif stage == "nrx":

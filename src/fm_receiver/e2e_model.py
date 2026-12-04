@@ -43,4 +43,5 @@ class E2EModel:
         frame_ids = torch.arange(self.next_frame_id, self.next_frame_id + batch_size)
         self.next_frame_id += batch_size
         observation = ObservationBatch(frame_ids, y, no, adapter.layout_id)
-        return SimulatedBatch(observation, TxLabels(bits, mapper_bits), x, noise, self.channel.last_h)
+        return SimulatedBatch(observation, TxLabels(bits, mapper_bits), x, noise, self.channel.last_h,
+                              self.channel.last_speed_mps)

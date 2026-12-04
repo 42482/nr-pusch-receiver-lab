@@ -26,6 +26,7 @@ class SimulatedBatch:
     tx_grid: Tensor
     noise: Tensor
     h_true: Tensor | None = None
+    speed_mps: Tensor | None = None
 
 
 @dataclass

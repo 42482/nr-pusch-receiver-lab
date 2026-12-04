@@ -1,0 +1,64 @@
+label = "nrx_mu_long_mcs9_u2r4"
+system = "../system/pusch_4prb_mcs9_u2r4.toml"
+
+[receiver]
+kind = "nrx"
+
+[source]
+repository = "https://github.com/NVlabs/neural_rx.git"
+commit = "b22b9ceccb7a7eb953314ae9ada5e847f6028324"
+
+[model.nrx]
+iterations = 2
+state_dim = 56
+init_units = [128, 128]
+aggregate_units = [[64], [64]]
+state_units = [[128, 128], [128, 128]]
+readout_units = [128]
+initial_channel_estimate = "ls-nearest"
+convolution = "sepconv"
+multiloss = true
+channel_auxiliary_loss = false
+
+[training]
+seeds = [42, 43]
+weight_decay = 1e-4
+gradient_clip = 1.0
+
+[training.overfit]
+frames = 64
+channel = "awgn"
+snr_db = 2.0
+seed_base = 100000
+max_steps = 4000
+eval_interval = 50
+mapper_ber_max = 1e-3
+
+[training.stages.nrx]
+steps = 200000
+learning_rate = 1e-3
+batch_size = 16
+microbatch = 4
+eval_interval = 2500
+validation_frames = 4096
+patience = 20
+max_hours = 12.0
+
+[training.stages.nrx.data]
+channels = ["tdl-a"]
+channel_weights = [1.0]
+snr_db = [-8.0, 8.0]
+train_seed_base = 1000000
+seed_stride = 1000000
+validation_seed_base = 50000000
+
+[data]
+shard_frames = 1024
+
+[nrx_cycle]
+# results/runs/mu_baseline_formal/jobs/nrx_train_data_u2r4_42/output/manifest.json
+train_42_sha256 = "4a26c8ec0d46a4aa4d0fd78baba0b17e53e4e052a280cd55b2952ca1e42781e9"
+# results/runs/mu_baseline_formal/jobs/nrx_train_data_u2r4_43/output/manifest.json
+train_43_sha256 = "661ec950a31c0cf20745ac7eeb6fcae8d2e4f1f448c10f10a2080ecc887d08fe"
+# results/runs/mu_baseline_formal/jobs/nrx_validation_u2r4/output/manifest.json
+validation_sha256 = "1738b9ca30892563d9afa6293aa748bc1124fd88250a0e71806d6641811e124f"

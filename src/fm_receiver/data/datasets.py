@@ -79,7 +79,14 @@ def _write_shard(output, manifest, entry, batches):
     mapper = np.concatenate([batch.labels.mapper_bits.cpu().numpy() for batch in batches]).astype(np.uint8)
     tb = np.concatenate([batch.labels.tb_bits.cpu().numpy() for batch in batches]).astype(np.uint8)
     obs_path, label_path = output / entry["observations"], output / entry["labels"]
-    shards.save_npz(obs_path, frame_ids=ids, y=y, no=no, layout_id=np.asarray(manifest["layout_id"]))
+    mobility = manifest["identity"].get("channel_model", {}).get("mobility", {})
+    extra = {}
+    if entry["channel"] in mobility or entry["channel"] is None and mobility:
+        users = manifest["num_tx"]
+        extra["speed_mps"] = np.concatenate([
+            batch.speed_mps.cpu().numpy() if batch.speed_mps is not None else
+            np.full((len(batch.observation.frame_ids), users), np.nan, np.float32) for batch in batches])
+    shards.save_npz(obs_path, frame_ids=ids, y=y, no=no, layout_id=np.asarray(manifest["layout_id"]), **extra)
     shards.save_npz(label_path, frame_ids=ids, mapper_bits=mapper, tb_bits=tb)
     entry = {**entry, "observation_sha256": shards.sha256(obs_path), "label_sha256": shards.sha256(label_path)}
     if (manifest["schema_version"] == shards.SCHEMA and entry["channel"] is not None
@@ -242,6 +249,8 @@ def make_testset(testset, config, output, device, root, *, points=None, diagnost
 
 @torch.inference_mode()
 def export_training(experiment, stage, seed, kind, output, device, root, *, shard_frames=None, frames=None):
+    if experiment.nrx_cycle is not None:
+        raise ValueError("The NRX cycle uses the archived training and validation manifests in nrx_cycle")
     if shard_frames is None:
         shard_frames = experiment.data.shard_frames if experiment.data is not None else 1024
     if kind not in TRAINING_KINDS or shard_frames <= 0:

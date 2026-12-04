@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the B1 and NRX training artifacts for one M5 topology and seed."""
+"""Verify M5 training artifacts or a C2 B1 artifact for one topology and seed."""
 
 import argparse
 from pathlib import Path
@@ -12,7 +12,9 @@ from fm_receiver.training.m5 import check_training
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--b1", required=True, type=Path)
-    parser.add_argument("--nrx", required=True, type=Path)
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--nrx", type=Path)
+    selection.add_argument("--b1-c2", choices=("mob", "turbo"))
     parser.add_argument("--topology", required=True, choices=("u1r4", "u2r4"))
     parser.add_argument("--seed", required=True, type=int, choices=(42, 43))
     parser.add_argument("--mcs", type=int, choices=(9, 16, 22), default=9)
@@ -20,8 +22,16 @@ def main():
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
     try:
-        output = output_path(args.output, args.b1, args.nrx)
-        manifest = check_training(args.b1, args.nrx, args.topology, args.seed, smoke=args.smoke, mcs=args.mcs)
+        if args.b1_c2:
+            from fm_receiver.training.c2 import check_c2_training
+
+            if args.smoke or args.mcs != 9:
+                parser.error("--b1-c2 verifies the completed MCS 9 formal run")
+            output = output_path(args.output, args.b1)
+            manifest = check_c2_training(args.b1, args.b1_c2, args.topology, args.seed)
+        else:
+            output = output_path(args.output, args.b1, args.nrx)
+            manifest = check_training(args.b1, args.nrx, args.topology, args.seed, smoke=args.smoke, mcs=args.mcs)
         with shards.empty_output(output):
             shards.write_json(output / "manifest.json", manifest)
     except (OSError, ValueError, KeyError) as exc:

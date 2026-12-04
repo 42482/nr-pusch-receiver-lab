@@ -3,6 +3,8 @@
 import argparse
 import importlib.metadata
 import importlib.util
+import json
+import math
 import os
 from pathlib import Path
 import random
@@ -16,14 +18,15 @@ from types import SimpleNamespace
 import numpy as np
 
 from ..config.schema import require_nrx_layout
-from ..config.pusch import validate_v2_codec
+from ..config.pusch import V2_MCS, validate_v2_codec
 from ..data.shards import (MU_LAYOUT_FIELDS, Reader, dataset, empty_output, load_npz, pusch_identity, read_json, read_manifest,
                            require_legacy_manifest, save_npz, sha256, verify_file, write_json, writer_lock)
 from ..evaluation.metrics import ue_labels
 from ..paths import output_path, require_empty_output
 from ..provenance import changed_files
 from .environment import validate
-from .experiment import (TOPOLOGY_FIELDS, experiment_fingerprint, implementation_record,
+from .experiment import (CYCLE_ANCHOR, CYCLE_FRAMES, CYCLE_PROTOCOL, CYCLE_TRAINING, TOPOLOGY_FIELDS,
+                         cycle_config, experiment_fingerprint, implementation_record,
                          validate_source_change)
 
 
@@ -127,9 +130,9 @@ class Frontend:
             self.encoder = tx._tb_encoder
             for pc in pcs:
                 validate_v2_codec(pc, self.encoder, s["mcs_index"])
-            if s["mcs_index"] != 9:
+            if s["mcs_index"] != 9 or cycle_config(experiment) is not None:
                 pusch = pusch_identity(metadata["layout"])
-                if experiment.get("pusch") != pusch:
+                if s["mcs_index"] != 9 and experiment.get("pusch") != pusch:
                     raise ValueError("NRX experiment and dataset PUSCH identities differ")
                 self.layout["pusch"] = pusch
             indices = np.stack([np.argwhere(user_grid[0] == 0) for user_grid in type_grid])
@@ -304,6 +307,62 @@ def train(args, root, experiment, frontend, train_data, tf, implementation):
         return _train(args, root, experiment, frontend, train_data, tf, implementation)
 
 
+def cycle_binding(experiment, seed):
+    config = cycle_config(experiment)
+    if config is None or type(seed) is not int or seed not in (42, 43):
+        raise ValueError("Expected an explicit NRX cycle and seed 42 or 43")
+    return {"protocol": CYCLE_PROTOCOL, "training_data": getattr(config, f"train_{seed}_sha256"),
+            "validation_data": config.validation_sha256}
+
+
+def validate_cycle_inputs(experiment, seed, identity, inputs, *, overfit, steps):
+    binding = cycle_binding(experiment, seed)
+    if overfit or steps not in (None, CYCLE_TRAINING["steps"]):
+        raise ValueError("NRX cycle starts from scratch (or its own resume) with the fixed update budget")
+    for role, kind, frames, expected_seed in (
+            ("training", "train", CYCLE_FRAMES, seed),
+            ("validation", "validation", CYCLE_TRAINING["validation_frames"], 42)):
+        manifest = inputs[role]
+        source = manifest["identity"]
+        exported_system = manifest["system_config"]
+        system = experiment["system_config"]
+        if (identity[f"{role}_data"] != binding[f"{role}_data"] or manifest.get("status") != "completed"
+                or manifest.get("diagnostic") or manifest.get("formal") is False
+                or source.get("diagnostic") or source.get("formal") is False
+                or (source.get("kind"), manifest["frames"], source.get("seed"), source.get("batch_size"))
+                != (kind, frames, expected_seed, CYCLE_TRAINING["batch_size"])
+                or any(exported_system[field] != system[field] for field in ("system", "dmrs"))
+                or any(manifest.get(field) != experiment[field] for field in TOPOLOGY_FIELDS)
+                or sum(shard["frames"] for shard in manifest["shards"]) != frames):
+            raise ValueError(f"NRX cycle {role} must match the bound formal archive")
+    return binding
+
+
+def cycle_usage(step):
+    frames = step * CYCLE_TRAINING["batch_size"]
+    epochs, tail = divmod(frames, CYCLE_FRAMES)
+    return {"unique_training_frames": CYCLE_FRAMES, "complete_passes": epochs,
+            "tail_frames": tail, "sample_visits": frames}
+
+
+def _fixed_order(obs, start):
+    ids = obs["frame_ids"]
+    if not np.array_equal(ids, np.arange(start, start + len(ids))):
+        raise ValueError("NRX cycle frame IDs must follow the fixed contiguous archive order")
+
+
+def _cycle_improved(value, best):
+    if not math.isfinite(value):
+        raise FloatingPointError("Nonfinite NRX cycle validation Mapper BCE")
+    return best is None or value < best
+
+
+def _write_cycle_history(output, history):
+    temporary = output / "history.jsonl.tmp"
+    temporary.write_text("".join(json.dumps(row, allow_nan=False) + "\n" for row in history))
+    os.replace(temporary, output / "history.jsonl")
+
+
 def _train(args, root, experiment, frontend, train_data, tf, implementation):
     options = experiment["training"]
     output = args.output
@@ -324,7 +383,8 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
     if train_data.manifest["frames"] % batch_size:
         raise ValueError(f"NRX training total frames must be a multiple of batch_size={batch_size}")
     diagnostic_datasets = [role for role, manifest in inputs.items() if manifest.get("diagnostic") is True]
-    expected_inputs = {"training": ("train", options["steps"] * batch_size),
+    cycle = cycle_config(experiment) is not None
+    expected_inputs = {"training": ("train", CYCLE_FRAMES if cycle else options["steps"] * batch_size),
                        "validation": ("validation", options["validation_frames"])}
     dataset_mismatches = {}
     for role, (kind, frames) in expected_inputs.items():
@@ -344,6 +404,9 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
                 "validation_data": sha256(args.validation / "manifest.json")}
     if multi_user and "pusch" in frontend.layout:
         identity.update(layout_id=frontend.layout_id, pusch=frontend.layout["pusch"])
+    if cycle:
+        identity["cycle"] = validate_cycle_inputs(experiment, args.seed, identity, inputs,
+                                                  overfit=args.overfit, steps=args.steps)
     if multi_user and args.overfit:
         recorded = train_data.manifest["identity"]
         schedule = recorded.get("data", {}).get("overfit_config", {})
@@ -385,8 +448,10 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
     # old prefixes are pruned only once no committed record can reference them.
     last = tf.train.CheckpointManager(checkpoint, str(output / "last"), max_to_keep=None)
     best = tf.train.CheckpointManager(checkpoint, str(output / "best"), max_to_keep=None)
+    anchor = tf.train.CheckpointManager(checkpoint, str(output / "anchor40k"), max_to_keep=None) if cycle else None
     score, stale, elapsed = None, 0, 0.
     best_path, best_hashes = None, {}
+    best_step, anchor_path, anchor_hashes, cycle_history = None, None, {}, []
     committed_step = None
     micro = options["microbatch"]
     if pointer is not None:
@@ -398,6 +463,18 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
         committed_step = pointer["step"]
         score, stale, elapsed = pointer["best_score"], pointer["stale"], pointer["elapsed_seconds"]
         best_path, best_hashes = pointer["best_checkpoint"], pointer["best_checkpoint_hashes"]
+        if cycle:
+            best_step, anchor_path = pointer["best_step"], pointer["anchor40k_checkpoint"]
+            anchor_hashes, cycle_history = pointer["anchor40k_checkpoint_hashes"], pointer["cycle_history"]
+            if int(step_var.numpy()) != committed_step:
+                raise ValueError("Restored NRX cycle step differs from its committed pointer")
+            if best_path is not None:
+                verified_checkpoint(output, best_path, best_hashes)
+            if committed_step >= CYCLE_ANCHOR:
+                if checkpoint_step(anchor_path, "anchor40k") != CYCLE_ANCHOR:
+                    raise ValueError("NRX cycle is missing its 40k anchor")
+                verified_checkpoint(output, anchor_path, anchor_hashes)
+            _write_cycle_history(output, cycle_history)
         micro = min(micro, restored_micro)
         if any(changes.values()):
             resume_source_changes.append({"step": pointer["step"], "source_changes": changes,
@@ -434,19 +511,29 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
             state["validation"] = restored_validation
         elif previous.get("step") == committed_step and "validation" in previous:
             state["validation"] = previous["validation"]
+        if cycle:
+            state.update(last_checkpoint=pointer["checkpoint"], last_checkpoint_hashes=pointer["checkpoint_hashes"])
+    if cycle:
+        state.update(best_step=best_step, anchor40k_checkpoint=anchor_path,
+                     anchor40k_checkpoint_hashes=anchor_hashes, **cycle_usage(int(step_var.numpy())))
     write_json(state_path, state)
 
     def gate_passed(metrics):
         return overfit_passed(metrics, overfit, frontend.num_tx if multi_user else None)
 
     def save(improved=False, validation=None):
-        nonlocal best_path, best_hashes, committed_step
+        nonlocal best_path, best_hashes, committed_step, best_step, anchor_path, anchor_hashes
         step = int(step_var.numpy())
         path = last.save(checkpoint_number=step)
         if improved:
             best_path = best.save(checkpoint_number=step)
             best_path = str(Path(best_path).resolve().relative_to(output.resolve()))
             best_hashes = checkpoint_hashes(output / best_path, output)
+            best_step = step
+        if cycle and step == CYCLE_ANCHOR and anchor_path is None:
+            prefix = Path(anchor.save(checkpoint_number=step))
+            anchor_path = str(prefix.resolve().relative_to(output.resolve()))
+            anchor_hashes = checkpoint_hashes(prefix, output)
         state.update(best_checkpoint=best_path, best_checkpoint_hashes=best_hashes)
         n = np.random.get_state()
         pointer = {"checkpoint": str(Path(path).resolve().relative_to(output.resolve())),
@@ -457,6 +544,12 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
                    "stale": stale, "microbatch": micro, "elapsed_seconds": elapsed + time.monotonic() - started,
                    "validation": validation,
                    "python_random": random.getstate(), "numpy_random": [n[0], n[1].tolist(), n[2], n[3], n[4]]}
+        if cycle:
+            checkpoint_records = {"best_step": best_step, "anchor40k_checkpoint": anchor_path,
+                                  "anchor40k_checkpoint_hashes": anchor_hashes}
+            pointer.update(checkpoint_records, cycle_history=cycle_history)
+            state.update(checkpoint_records, last_checkpoint=pointer["checkpoint"],
+                         last_checkpoint_hashes=pointer["checkpoint_hashes"], **cycle_usage(step))
         write_json(pointer_path, pointer)
         committed_step = step
         state.update(implementation_hashes=current_hashes, provenance=current_provenance)
@@ -506,6 +599,8 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
                 break
             index = int(step_var.numpy()) * options["batch_size"] % train_data.manifest["frames"]
             obs, truth = train_data.fetch(index, options["batch_size"])
+            if cycle:
+                _fixed_order(obs, index)
             try:
                 update(tf.constant(obs["y"]), tf.constant(truth["mapper_bits"], tf.float32))
             except tf.errors.ResourceExhaustedError:
@@ -527,6 +622,8 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
                 frames = validation.manifest["frames"]
                 for offset in range(0, frames, micro):
                     obs, truth = validation.fetch(offset, min(micro, frames - offset))
+                    if cycle:
+                        _fixed_order(obs, offset)
                     logits = frontend.predict(obs["y"])
                     targets = tf.constant(truth["mapper_bits"], tf.float32)
                     bce = tf.nn.sigmoid_cross_entropy_with_logits(labels=targets, logits=logits)
@@ -549,7 +646,7 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
                 else:
                     value = total_loss / total_bits
                     metrics = {"mapper_bce": value, "mapper_ber": errors / total_bits}
-                improved = score is None or value < score
+                improved = _cycle_improved(value, score) if cycle else score is None or value < score
                 score, stale = (value, 0) if improved else (score, stale + 1)
                 if args.overfit:
                     prediction_path = output / "gate_predictions"
@@ -561,18 +658,22 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
                         metrics.update(counts)
                     else:
                         metrics.update(gate_counts(root, args.validation, prediction_path, output))
+                if cycle:
+                    cycle_history.append({"step": step, **metrics})
                 save(improved, metrics)
                 state.update(step=step, validation=metrics, best_score=score, microbatch=micro,
                              elapsed_seconds=elapsed + time.monotonic() - started, heartbeat_epoch=time.time())
-                with (output / "history.jsonl").open("a") as stream:
-                    import json
-                    stream.write(json.dumps({"step": step, **metrics}) + "\n")
+                if cycle:
+                    _write_cycle_history(output, cycle_history)
+                else:
+                    with (output / "history.jsonl").open("a") as stream:
+                        stream.write(json.dumps({"step": step, **metrics}) + "\n")
                 write_json(state_path, state)
                 print(f"NRX seed={args.seed} step={step}: BCE={value:.6g}, BER={metrics['mapper_ber']:.6g}", flush=True)
                 if args.overfit and gate_passed(metrics):
                     state.update(status="completed", overfit_passed=True)
                     break
-                if not args.overfit and stale >= options["patience"]:
+                if not args.overfit and stale >= options["patience"] and (not cycle or step < limits):
                     state["status"] = "early_stopped"
                     break
         else:
@@ -590,6 +691,10 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
     finally:
         state.update(step=int(step_var.numpy()), elapsed_seconds=elapsed + time.monotonic() - started,
                      heartbeat_epoch=time.time())
+        if cycle:
+            stop_reason = {"completed": "step_limit", "early_stopped": "patience",
+                           "budget_exhausted": "wall_clock"}.get(state["status"], state["status"])
+            state.update(stop_reason=stop_reason, stop_step=state["step"], **cycle_usage(state["step"]))
         write_json(state_path, state)
     return 0 if state["status"] in ("completed", "early_stopped") else 2
 
@@ -600,13 +705,13 @@ def tuple_state(value):
 
 def main(root):
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("probe", "train", "predict"))
+    parser.add_argument("action", choices=("probe", "train", "predict", "check-cycle"))
     parser.add_argument("--experiment", type=Path, required=True)
-    parser.add_argument("--dataset", type=Path, required=True)
+    parser.add_argument("--dataset", type=Path)
     parser.add_argument("--validation", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--checkpoint-dir", type=Path, help="Training output directory for predict")
-    parser.add_argument("--checkpoint", metavar="last|best",
+    parser.add_argument("--checkpoint", metavar="last|best|anchor40k",
                         help="Predict checkpoint selection (default: best). Also accepts a legacy training path.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
@@ -616,8 +721,17 @@ def main(root):
     parser.add_argument("--steps", type=int)
     parser.add_argument("--max-hours", type=float, default=8.)
     args = parser.parse_args()
+    if args.action == "check-cycle":
+        if args.checkpoint_dir is None:
+            parser.error("check-cycle requires --checkpoint-dir DIR")
+        result = check_cycle_training(args.checkpoint_dir, read_json(args.experiment), args.seed)
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return 0
+    if args.dataset is None or args.output is None:
+        parser.error("probe, train and predict require --dataset and --output")
+    selections = ("last", "best", "anchor40k")
     selection = args.checkpoint or "best"
-    if args.action == "predict" and args.checkpoint_dir is None and selection not in ("last", "best"):
+    if args.action == "predict" and args.checkpoint_dir is None and selection not in selections:
         args.checkpoint_dir, selection = Path(selection), "best"
     try:
         args.output = output_path(args.output, *(path for path in (args.dataset, args.validation, args.checkpoint_dir)
@@ -626,8 +740,10 @@ def main(root):
             require_empty_output(args.output)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
-    if args.action == "predict" and (args.checkpoint_dir is None or selection not in ("last", "best")):
-        parser.error("predict requires --checkpoint-dir DIR and accepts --checkpoint last|best")
+    if args.action == "train" and args.validation is None:
+        parser.error("train requires --validation")
+    if args.action == "predict" and (args.checkpoint_dir is None or selection not in selections):
+        parser.error("predict requires --checkpoint-dir DIR and accepts --checkpoint last|best|anchor40k")
     experiment = read_json(args.experiment)
     metadata = read_manifest(args.dataset)
     source = Path(experiment["sources"]["upstream"])
@@ -660,22 +776,15 @@ def main(root):
         saved = read_json(args.checkpoint_dir / "manifest.json")
         if saved["identity"]["experiment"] != experiment_fingerprint(experiment):
             raise ValueError("Inference experiment differs from training")
-        if experiment.get("pusch") is not None and (
+        cycle = cycle_config(experiment) is not None
+        if (experiment.get("pusch") is not None or cycle) and (
                 saved["identity"].get("pusch") != frontend.layout["pusch"]
                 or saved["identity"].get("layout_id") != frontend.layout_id):
             raise ValueError("NRX checkpoint PUSCH identity differs from the inference layout")
-        if selection == "last":
-            path, training = last_checkpoint(args.checkpoint_dir, saved)
-        else:
-            name = saved.get("best_checkpoint")
-            if not name:
-                raise ValueError("No committed best NRX checkpoint")
-            hashes = saved["best_checkpoint_hashes"]
-            path = verified_checkpoint(args.checkpoint_dir, name, hashes)
-            training = None
-            if experiment.get("layout_version") == 2:
-                step = checkpoint_step(name, "best")
-                training = prediction_training(saved, step, "best", name, hashes)
+        if cycle and saved["identity"].get("cycle") != cycle_binding(experiment, args.seed):
+            raise ValueError("Prediction NRX cycle archive binding differs")
+        path, training = select_checkpoint(args.checkpoint_dir, saved, selection,
+                                           multi_user=experiment.get("layout_version") == 2)
         if training is not None and training["training_seed"] != args.seed:
             raise ValueError("Prediction seed differs from the training seed")
         # Inference deliberately never opens label files.
@@ -733,8 +842,11 @@ def prediction_training(saved, step, selection, name, hashes):
     seed = saved["identity"].get("seed")
     if type(seed) is not int:
         raise ValueError("Missing NRX training seed")
-    return {"training_seed": seed, "training_step": step, "checkpoint_selection": selection,
-            "checkpoint_identity": {"prefix": name, "file_sha256": hashes}}
+    result = {"training_seed": seed, "training_step": step, "checkpoint_selection": selection,
+              "checkpoint_identity": {"prefix": name, "file_sha256": hashes}}
+    if "cycle" in saved["identity"]:
+        result["nrx_cycle"] = saved["identity"]["cycle"]
+    return result
 
 
 def last_checkpoint(directory, saved):
@@ -746,5 +858,78 @@ def last_checkpoint(directory, saved):
             or checkpoint_step(name, "last") != step):
         raise ValueError("Committed last NRX checkpoint step differs from the training manifest")
     hashes = pointer.get("checkpoint_hashes")
+    if "cycle" in saved["identity"] and (name != saved.get("last_checkpoint")
+                                        or hashes != saved.get("last_checkpoint_hashes")):
+        raise ValueError("NRX cycle last checkpoint differs from the training manifest")
     path = verified_checkpoint(directory, name, hashes)
     return path, prediction_training(saved, step, "last", name, hashes)
+
+
+def select_checkpoint(directory, saved, selection, *, multi_user=True):
+    directory = Path(directory)
+    if selection == "last":
+        return last_checkpoint(directory, saved)
+    cycle = "cycle" in saved["identity"]
+    if selection != "best" and (selection != "anchor40k" or not cycle):
+        raise ValueError("anchor40k requires an NRX cycle run")
+    name = saved.get(f"{selection}_checkpoint")
+    if not name:
+        raise ValueError(f"No committed {selection} NRX checkpoint")
+    hashes = saved[f"{selection}_checkpoint_hashes"]
+    path = verified_checkpoint(directory, name, hashes)
+    if not multi_user:
+        return path, None
+    step = checkpoint_step(name, selection)
+    if cycle and (step > saved["step"] or step != (CYCLE_ANCHOR if selection == "anchor40k" else saved["best_step"])):
+        raise ValueError(f"Committed {selection} NRX cycle step differs")
+    return path, prediction_training(saved, step, selection, name, hashes)
+
+
+def check_cycle_training(directory, experiment, seed):
+    """Accept either protocol endpoint and verify history, data identity and all three checkpoints."""
+    directory = Path(directory)
+    saved = read_json(directory / "manifest.json")
+    pointer = read_json(directory / "resume.json")
+    binding = cycle_binding(experiment, seed)
+    identity = saved["identity"]
+    options = experiment["training"]
+    system = experiment["system_config"]["system"]
+    expected_pusch = pusch_identity(V2_MCS[system["mcs_index"]].layout, mcs_index=system["mcs_index"])
+    if (identity.get("cycle") != binding or identity.get("seed") != seed or identity.get("overfit") is not False
+            or identity.get("experiment") != experiment_fingerprint(experiment)
+            or identity.get("pusch") != expected_pusch or not identity.get("layout_id")
+            or any(identity.get(role) != binding[role] for role in ("training_data", "validation_data"))
+            or saved.get("options") != options or saved.get("formal_training") is not True
+            or saved.get("diagnostic_datasets") != [] or saved.get("dataset_mismatches") != {}):
+        raise ValueError("NRX cycle training identity differs from the formal protocol")
+    step, reason = saved.get("step"), saved.get("stop_reason")
+    cap, interval, patience = (options[key] for key in ("steps", "eval_interval", "patience"))
+    if (type(step) is not int or not CYCLE_ANCHOR <= step <= cap or step % interval
+            or step != saved.get("stop_step")
+            or (saved.get("status"), reason) != (("completed", "step_limit") if step == cap else
+                                                 ("early_stopped", "patience"))
+            or any(saved.get(key) != value for key, value in cycle_usage(step).items())):
+        raise ValueError("NRX cycle did not reach a valid protocol endpoint")
+    history = [json.loads(line) for line in (directory / "history.jsonl").read_text().splitlines()]
+    if history != pointer.get("cycle_history") or [row["step"] for row in history] != list(range(interval, step + 1, interval)):
+        raise ValueError("NRX cycle validation history differs from its committed schedule")
+    best_step, best_bce, stale = None, None, 0
+    for row in history:
+        if stale >= patience:
+            raise ValueError("NRX cycle continued past its patience limit")
+        value = row["mapper_bce"]
+        if _cycle_improved(value, best_bce):
+            best_step, best_bce, stale = row["step"], value, 0
+        else:
+            stale += 1
+    if (reason == "patience" and stale != patience or pointer.get("stale") != stale
+            or any(record.get("best_step") != best_step or record.get("best_score") != best_bce
+                   for record in (saved, pointer))
+            or any(saved.get(key) != pointer.get(key) for selection in ("best", "anchor40k")
+                   for key in (f"{selection}_checkpoint", f"{selection}_checkpoint_hashes"))
+            or {key: value for key, value in history[-1].items() if key != "step"} != saved.get("validation")):
+        raise ValueError("NRX cycle best checkpoint or stopping decision differs from validation history")
+    return {"status": "completed", "training_seed": seed, "stop_step": step, "stop_reason": reason,
+            "best_step": best_step, "best_mapper_bce": best_bce, "nrx_cycle": binding, **cycle_usage(step),
+            "checkpoints": {selection: select_checkpoint(directory, saved, selection)[1]
+                            for selection in ("best", "last", "anchor40k")}}

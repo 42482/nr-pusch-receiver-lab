@@ -11,6 +11,7 @@ import torch
 
 from ..config import InnerModelConfig, ModelConfig, OuterModelConfig
 from ..config.loader import parse_model_config
+from ..models.outer import feedback_contract
 from ..provenance import changed_files, source_hashes as source_hashes
 from .stages import CHECKPOINT_NETWORKS, STAGES
 
@@ -89,6 +90,10 @@ def checkpoint_model_config(value):
     config = parse_model_config(value.get("model_config"))
     if {key for key in CHECKPOINT_NETWORKS if getattr(config, key) is not None} != present:
         raise ValueError("Checkpoint model_config does not match its network weights")
+    feedback = feedback_contract(config.outer)
+    if value.get("feedback_contract") != feedback or (feedback is not None and (
+            kind != "outer" or value.get("signature", {}).get("feedback_contract") != feedback)):
+        raise ValueError("Checkpoint B1-turbo feedback contract mismatch")
     if kind == "md":
         from ..models.md import md_contract
         if config.md.variant == "pdp-init" or value.get("md_contract") != md_contract(config.md):
@@ -111,7 +116,8 @@ def resume_signature_matches(checkpoint, signature):
         value = {**value, "stage_config": {key: setting for key, setting in stage.items() if key not in adjustable}}
         model = value.get("model_config")
         if isinstance(model, dict) and isinstance(model.get("outer"), dict):
-            value["model_config"] = {**model, "outer": {"chest_readout": False, **model["outer"]}}
+            value["model_config"] = {**model, "outer": {"chest_readout": False, "feedback_rounds": 0,
+                                                      **model["outer"]}}
         return value
 
     return identity(recorded) == identity(signature)

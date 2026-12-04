@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native TensorFlow worker. Predict with --checkpoint-dir DIR --checkpoint last|best."""
+"""Native TensorFlow worker. Predict with --checkpoint-dir DIR --checkpoint last|best|anchor40k."""
 
 from pathlib import Path
 import sys

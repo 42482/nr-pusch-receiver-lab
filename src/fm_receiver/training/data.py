@@ -37,7 +37,8 @@ class TrainingData:
         return SimulatedBatch(ObservationBatch(obs.frame_ids[part], obs.y[part], no, obs.layout_id),
                               TxLabels(batch.labels.tb_bits[part], batch.labels.mapper_bits[part]),
                               batch.tx_grid[part], batch.noise[part],
-                              batch.h_true[part] if batch.h_true is not None else None)
+                              batch.h_true[part] if batch.h_true is not None else None,
+                              batch.speed_mps[part] if batch.speed_mps is not None else None)
 
     def _generate_group(self, group, validation):
         model, options = self.model, self.options

@@ -120,9 +120,13 @@ def _topology(layout):
     return users, antennas
 
 
-def observations(path, layout, layout_id=None):
-    value = load_npz(path, fields={"frame_ids", "layout_id", "y", "no"},
-                     field_error="Observation shards contain only frame IDs, layout, Y and noise")
+def observations(path, layout, layout_id=None, *, mobility=(), mixed_mobility=False):
+    fields = {"frame_ids", "layout_id", "y", "no"}
+    if mobility:
+        fields.add("speed_mps")
+    field_error = ("Unexpected mobility observation fields" if mobility else
+                   "Observation shards contain only frame IDs, layout, Y and noise")
+    value = load_npz(path, fields=fields, field_error=field_error)
     ids, y, no = value["frame_ids"], value["y"], value["no"]
     if layout.get("layout_version") == 2:
         if layout_id is not None and layout_id != layout.get("layout_id"):
@@ -132,7 +136,7 @@ def observations(path, layout, layout_id=None):
         raise ValueError("Observation layout mismatch")
     if ids.dtype != np.int64 or ids.ndim != 1 or len(np.unique(ids)) != len(ids):
         raise ValueError("Frame IDs must be unique int64 values")
-    _, antennas = _topology(layout)
+    users, antennas = _topology(layout)
     shape = (len(ids), 1, antennas, _dimension(layout, "num_ofdm_symbols"), _dimension(layout, "fft_size"))
     if y.dtype != np.complex64 or y.shape != shape:
         raise ValueError(f"Expected complex64 Y with shape {shape}")
@@ -140,6 +144,17 @@ def observations(path, layout, layout_id=None):
         raise ValueError("Expected positive float32 noise[B]")
     if not np.isfinite(y).all() or not np.isfinite(no).all():
         raise ValueError("Nonfinite observations")
+    if mobility:
+        speed = value["speed_mps"]
+        if speed.dtype != np.float32 or speed.shape != (len(ids), users):
+            raise ValueError("Expected float32 speed_mps[B,U]")
+        valid = np.zeros(len(ids), dtype=bool)
+        for rule in mobility:
+            valid |= ((speed >= rule["min_speed_mps"]) & (speed <= rule["max_speed_mps"])).all(axis=1)
+        if mixed_mobility:
+            valid |= np.isnan(speed).all(axis=1)
+        if not valid.all():
+            raise ValueError("Invalid recorded mobility speed")
     return value
 
 
@@ -245,7 +260,18 @@ def read_manifest(path, *, consumer=None, support=None):
 
 def read_shard(path, manifest, shard, with_labels=False):
     p = verify_file(path, shard["observations"], shard["observation_sha256"])
-    obs = observations(p, manifest["layout"], manifest["layout_id"])
+    identity = manifest.get("identity", {})
+    mobility = identity.get("channel_model", {}).get("mobility", {})
+    channel = shard.get("channel")
+    mixed = False
+    if channel is None and mobility:
+        data = identity["data"]
+        channels = (data["overfit_config"]["channel"],) if data["overfit"] else data["data"]["channels"]
+        mixed = any(name not in mobility for name in channels)
+        rules = tuple(mobility.values())
+    else:
+        rules = (mobility[channel],) if channel in mobility else ()
+    obs = observations(p, manifest["layout"], manifest["layout_id"], mobility=rules, mixed_mobility=mixed)
     if len(obs["frame_ids"]) != shard["frames"]:
         raise ValueError("Shard frame count differs")
     truth = None

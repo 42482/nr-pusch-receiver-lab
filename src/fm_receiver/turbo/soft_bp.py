@@ -62,25 +62,48 @@ class SoftBPDecoder(torch.nn.Module):
         channel[ldpc.k:ldpc.k_ldpc] = -LLR_MAX
         self.register_buffer("channel_template", channel)
 
-    @torch.inference_mode()
-    def decode_soft(self, mapper_llr, *, hard_result=None):
-        """Return TB, CRC, APP, extrinsic LLRs, and per-frame/UE saturation rates."""
+    def _mapper_input(self, mapper_llr):
         if (mapper_llr.ndim != 3 or mapper_llr.shape[1:] != (self.num_ues, self.num_bits)
                 or not mapper_llr.is_floating_point() or mapper_llr.device != self.perm.device):
             raise ValueError(f"Expected real Mapper LLR [B,{self.num_ues},{self.num_bits}] on the decoder device")
-        mapper_llr = mapper_llr.float()
-        tb_hat, crc_ok = self.tb_decoder(mapper_llr) if hard_result is None else hard_result
+        return mapper_llr.float()
 
+    def _full_app(self, mapper_llr):
         cb_llr = (mapper_llr * self.scramble_sign).index_select(-1, self.perm_inv).unsqueeze(-2)
         channel = self.channel_template.expand(*cb_llr.shape[:-1], -1).index_copy(-1, self.sent, cb_llr)
-        full_app = self.bp(channel)
+        return self.bp(channel)
+
+    def _tb_from_app(self, full_app):
         # The LDPC hard path resolves zero LLRs to 1 in descrambled coordinates.
         info_hat = (full_app[:, :, 0, :self.info_bits] >= 0).float()
-        soft_tb, soft_crc = self.crc_decoder(info_hat)
-        if not (torch.equal(soft_tb, tb_hat) and torch.equal(soft_crc.squeeze(-1), crc_ok)):
-            raise RuntimeError("Soft BP and TBDecoder disagree on TB or CRC")
+        tb, crc = self.crc_decoder(info_hat)
+        return tb, crc.squeeze(-1)
 
-        app = full_app.index_select(-1, self.sent).squeeze(-2).index_select(-1, self.perm) * self.scramble_sign
+    def _mapper_app(self, full_app):
+        return full_app.index_select(-1, self.sent).squeeze(-2).index_select(-1, self.perm) * self.scramble_sign
+
+    @torch.no_grad()
+    def decode_app(self, mapper_llr):
+        """Return detached Mapper APP for feedback, without doing TB/CRC recovery."""
+        return self._mapper_app(self._full_app(self._mapper_input(mapper_llr)))
+
+    @torch.no_grad()
+    def decode_round(self, mapper_llr):
+        """Derive TB, CRC and Mapper APP from a single soft BP pass."""
+        full_app = self._full_app(self._mapper_input(mapper_llr))
+        tb, crc = self._tb_from_app(full_app)
+        return tb, crc, self._mapper_app(full_app)
+
+    @torch.inference_mode()
+    def decode_soft(self, mapper_llr, *, hard_result=None):
+        """Return TB, CRC, APP, extrinsic LLRs, and per-frame/UE saturation rates."""
+        mapper_llr = self._mapper_input(mapper_llr)
+        tb_hat, crc_ok = self.tb_decoder(mapper_llr) if hard_result is None else hard_result
+        full_app = self._full_app(mapper_llr)
+        soft_tb, soft_crc = self._tb_from_app(full_app)
+        if not (torch.equal(soft_tb, tb_hat) and torch.equal(soft_crc, crc_ok)):
+            raise RuntimeError("Soft BP and TBDecoder disagree on TB or CRC")
+        app = self._mapper_app(full_app)
         # In log(P(1)/P(0)) coordinates APP_j = clip(L_ch,j) + sum_i m_(i->j).
         # These coordinates have only been permuted and sign-flipped, so clipping
         # commutes with the mapping and we can recover the same sum in Mapper order.

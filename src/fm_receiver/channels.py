@@ -7,13 +7,13 @@ import torch
 from sionna.phy.constants import SPEED_OF_LIGHT
 from sionna.phy.channel import AWGN, ApplyOFDMChannel, GenerateOFDMChannel
 from sionna.phy.channel.tr38901 import TDL
-from sionna.phy.utils import complex_normal
+from sionna.phy.utils import complex_normal, rand
 
-from .config.schema import TDLConfig
+from .config.schema import MOBILITY_CHANNELS, TDLConfig
 
 AWGN_MU_RULE = "unit-modulus negative-sign DFT first U columns; [1,1] for (2,1)"
 MU_TDL_NORMALIZATION = "per frame and UE, mean over antennas and OFDM grid"
-_MU_TDL_SCENARIOS = ("tdl-a", "double-tdl", "tdl-c300")
+_MU_TDL_SCENARIOS = ("tdl-a", "double-tdl", "tdl-c300", *MOBILITY_CHANNELS)
 _STREAMS_PER_FRAME = 4
 _TDL_NUM_SINUSOIDS = 20
 
@@ -34,6 +34,27 @@ class DoubleTDLLink:
 
 DOUBLE_TDL = (DoubleTDLLink("B", 100e-9, 400.), DoubleTDLLink("C", 300e-9, 100.))
 TDL_C300 = TDLConfig(delay_spread_s=300e-9, carrier_frequency_hz=3.5e9, speed_mps=3.0)
+MOBILITY_SPEEDS = {"tdl-a-mob": (0., 40.), "tdl-a-fast": (30., 30.)}
+MOBILITY_TDL = TDLConfig(delay_spread_s=100e-9, carrier_frequency_hz=3.5e9)
+
+
+def mobility_identity(scenarios):
+    return {
+        scenario: {
+            "profile": "A", "delay_spread_s": MOBILITY_TDL.delay_spread_s,
+            "carrier_frequency_hz": MOBILITY_TDL.carrier_frequency_hz,
+            "spec_version": MOBILITY_TDL.spec_version, "num_sinusoids": _TDL_NUM_SINUSOIDS,
+            "min_speed_mps": low, "max_speed_mps": high,
+            "speed_distribution": "fixed" if low == high else "uniform",
+            "granularity": "per frame and UE link, shared by all antennas, taps and OFDM symbols",
+            "stream": {"formula": "(little-endian SHA256(decimal data seed) first 8 bytes + "
+                                  "streams_per_frame * frame_id + 2 + ue_index) modulo 2**64",
+                       "streams_per_frame": _STREAMS_PER_FRAME, "draw": "Sionna 2.2.0 TDL first float32 draw"},
+            "normalization": MU_TDL_NORMALIZATION,
+            "record": "speed_mps[B,U], NaN on other channels in mixed training shards",
+        }
+        for scenario, (low, high) in MOBILITY_SPEEDS.items() if scenario in scenarios
+    }
 
 
 def mu_channel_identity(config, users, *, scenarios=()):
@@ -56,6 +77,9 @@ def mu_channel_identity(config, users, *, scenarios=()):
     }
     if "tdl-c300" in scenarios:
         identity["tdl_c300"] = {"profile": "C", **asdict(TDL_C300)}
+    mobility = mobility_identity(scenarios)
+    if mobility:
+        identity["mobility"] = mobility
     return identity
 
 
@@ -88,12 +112,14 @@ class SoftwareChannel:
         self.resource_grid, self.config = resource_grid, config
         self.tdl = None
         self.last_h = None
+        self.last_speed_mps = None
         self.diagnostics = {}
         self.layout_version = getattr(resource_grid, "layout_version", 1)
         if self.layout_version == 2:
             self.seed = seed
             self.next_frame_id = 0
             self.mu_rng = torch.Generator(device=device)
+            self.speed_rng = None
             self.mu_tdl = {}
             self.apply_ofdm = ApplyOFDMChannel(precision="single", device=device)
             users, antennas = resource_grid.num_tx, resource_grid.num_rx_ant
@@ -104,6 +130,7 @@ class SoftwareChannel:
 
     def __call__(self, x, scenario: str, snr_db: float | None, receiver_noise_floor: float, *, frame_seeds=None):
         self.last_h = None
+        self.last_speed_mps = None
         if self.layout_version == 2:
             if frame_seeds is not None:
                 return self._apply_mu(x, scenario, snr_db, receiver_noise_floor, frame_seeds)
@@ -151,14 +178,17 @@ class SoftwareChannel:
                 profiles = [(link.profile, link) for link in DOUBLE_TDL[:users]]
             elif scenario == "tdl-c300":
                 profiles = [("C", TDL_C300)] * users
+            elif scenario in MOBILITY_SPEEDS:
+                profiles = [("A", MOBILITY_TDL)] * users
             else:
                 raise ValueError(f"Unknown multi-user TDL scenario: {scenario}")
             cp_s = rg.cyclic_prefix_length / (rg.fft_size * rg.subcarrier_spacing)
             channels, max_delays = [], []
             for ue, (profile, c) in enumerate(profiles):
+                low, high = MOBILITY_SPEEDS.get(scenario, (c.speed_mps, c.speed_mps))
                 model = _SeededTDL(profile, c.delay_spread_s, c.carrier_frequency_hz,
                                    num_sinusoids=_TDL_NUM_SINUSOIDS,
-                                   min_speed=c.speed_mps, max_speed=c.speed_mps,
+                                   min_speed=low, max_speed=high,
                                    num_rx_ant=antennas, num_tx_ant=1, precision="single",
                                    device=self.device, spec_version=c.spec_version)
                 max_delay = float(model.delays.max())
@@ -189,13 +219,30 @@ class SoftwareChannel:
         no = torch.full((len(x),), variance, dtype=torch.float32, device=self.device)
         if scenario in _MU_TDL_SCENARIOS:
             links = []
+            speed_links = []
+            bounds = MOBILITY_SPEEDS.get(scenario)
+            if scenario == "tdl-a-mob" and self.speed_rng is None:
+                self.speed_rng = torch.Generator(device=self.device)
             for ue, channel in enumerate(self._tdl_links(scenario)):
                 frames = []
+                speeds = []
                 for seed in frame_seeds:
-                    self.mu_rng.manual_seed((seed + 2 + ue) % 2**64)
+                    link_seed = (seed + 2 + ue) % 2**64
+                    self.mu_rng.manual_seed(link_seed)
                     frames.append(channel(1))
+                    if scenario == "tdl-a-mob":
+                        # Replay the Doppler draw in speed units without advancing the channel stream.
+                        draw = rand((1,) * 8, dtype=torch.float32, device=self.device,
+                                    generator=self.speed_rng.manual_seed(link_seed))
+                        speeds.append(draw.reshape(()) * (bounds[1] - bounds[0]) + bounds[0])
                 links.append(torch.cat(frames))
+                if speeds:
+                    speed_links.append(torch.stack(speeds))
             self.last_h = torch.cat(links, dim=3)
+            if speed_links:
+                self.last_speed_mps = torch.stack(speed_links, dim=1)
+            elif bounds is not None:
+                self.last_speed_mps = no.new_full((len(x), rg.num_tx), bounds[0])
         else:
             self.last_h = self.mu_h[None, None, :, :, None, None, None].expand(
                 len(x), 1, -1, -1, 1, *x.shape[-2:])

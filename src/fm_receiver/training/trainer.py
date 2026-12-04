@@ -7,15 +7,18 @@ import os
 import signal
 import time
 
+import numpy as np
 import torch
 from torch import nn
+from torch.nn import functional as F
 
+from ..channels import mobility_identity
 from ..config import Experiment, StageConfig
 from ..data.schema import ReceiverResult
 from ..data.shards import save_npz, sha256, writer_lock
 from ..decoders.tb import bp20_contract, decode_mapper_oracle
 from ..e2e_model import E2EModel
-from ..models.outer import OuterTransformer
+from ..models.outer import OuterTransformer, feedback_contract
 from ..models.gecct import GroupedECCT
 from ..models.md import MdReceiver, md_contract
 from ..provenance import changed_files, collect
@@ -34,6 +37,8 @@ from .stages import CHECKPOINT_NETWORKS, STAGES, check_training_layout
 # At 20 dB the AWGN-MU fixture produces logits in the hundreds. Temper only
 # its optimization logits so BCE has a representable gradient in float32.
 MD_FIXTURE_LLR_SCALE = 1. / 40
+TRAIN_SPEED_FILE = "training_speed_mps.f32"
+VALIDATION_SPEED_FILE = "validation_speed_mps.npz"
 
 
 def build_training(experiment: Experiment, device, options):
@@ -64,6 +69,14 @@ def _backward_batch(data, networks, options, step, microbatch):
     scale = MD_FIXTURE_LLR_SCALE if options.stage == "md" and options.overfit else 1.
     for offset in range(0, options.batch_size, microbatch):
         batch = data.batch(step, offset, microbatch)
+        if networks.feedback_rounds:
+            weight = microbatch / (options.batch_size * networks.feedback_rounds)
+            for llr, _ in networks.turbo_rounds(batch.observation):
+                loss = F.binary_cross_entropy_with_logits(llr, batch.labels.mapper_bits)
+                if not bool(torch.isfinite(loss)):
+                    raise FloatingPointError("Nonfinite B1-turbo training loss")
+                (weight * loss).backward()
+            continue
         loss, _, _, _ = networks.loss(batch, llr_scale=scale)
         if not bool(torch.isfinite(loss)):
             raise FloatingPointError("Nonfinite training loss")
@@ -114,8 +127,67 @@ def optimizer_step(data, networks, optimizer, options, step, microbatch):
 
 
 @torch.no_grad()
+def _validate_turbo(data, networks, options):
+    adapter = networks.components.adapter
+    labels = ue_labels([asdict(ue) for ue in adapter.ue_table])[1:]
+    total = options.overfit_config.frames if options.overfit else options.validation_frames
+    rounds = networks.feedback_rounds
+    counts = [ErrorCounts() for _ in range(rounds)]
+    names = ("mapper_bce", "mapper_bit_errors", "input_saturation_rate", "app_saturation_rate",
+             "feedback_nonfinite_frames", "feedback_mean_power", "wrong_to_right", "right_to_wrong")
+    totals = torch.zeros((rounds, len(names), adapter.num_tx), dtype=torch.float64, device=data.model.device)
+    for offset in range(0, total, options.microbatch):
+        size = min(options.microbatch, total - offset)
+        batch = data.batch(0, offset, size, validation=True)
+        target = batch.labels.mapper_bits
+        previous = None
+        for index, (llr, result) in enumerate(networks.turbo_rounds(batch.observation, decode=True)):
+            counts[index].update(batch.labels.tb_bits, result)
+            wrong = (result.tb_hat != batch.labels.tb_bits).any(dim=-1)
+            diagnostics = result.diagnostics
+            values = [
+                F.binary_cross_entropy_with_logits(llr, target, reduction="none").sum(dim=(0, 2)),
+                ((llr > 0) != target.bool()).sum(dim=(0, 2)),
+                diagnostics["input_saturation_rate"].sum(dim=0),
+                diagnostics["app_saturation_rate"].sum(dim=0),
+                (~diagnostics["feedback_finite"]).sum(dim=0),
+                diagnostics["feedback_mean_power"].sum(dim=0),
+            ]
+            totals[index, :len(values)] += torch.stack(values)
+            if previous is not None:
+                totals[index, -2] += (previous & ~wrong).sum(dim=0)
+                totals[index, -1] += (~previous & wrong).sum(dim=0)
+            previous = wrong
+    ue_bits = total * adapter.encoder.n
+    records = []
+    for index, (counter, values) in enumerate(zip(counts, totals.transpose(1, 2).tolist(), strict=True), 1):
+        per_ue = []
+        for label, ue, values_for_ue in zip(labels, counter.per_ue, values, strict=True):
+            bce, errors, saturation, app_saturation, nonfinite, power, improved, regressed = values_for_ue
+            per_ue.append(label | ue.to_dict(include_frames=True) | {
+                "mapper_bce": bce / ue_bits, "mapper_ber": errors / ue_bits,
+                "mapper_bit_errors": int(errors), "mapper_total_bits": ue_bits,
+                "input_saturation_rate": saturation / total, "app_saturation_rate": app_saturation / total,
+                "feedback_nonfinite_frames": int(nonfinite), "feedback_mean_power": power / total,
+                **({"wrong_to_right": int(improved), "right_to_wrong": int(regressed)} if index > 1 else {}),
+            })
+        records.append({"round": index, "per_ue": per_ue, **counter.to_dict(include_frames=True),
+                        **{name: sum(ue[name] for ue in per_ue) / len(per_ue) for name in (
+                            "mapper_bce", "mapper_ber", "input_saturation_rate", "app_saturation_rate")},
+                        "mapper_bit_errors": sum(ue["mapper_bit_errors"] for ue in per_ue),
+                        "mapper_total_bits": ue_bits * adapter.num_tx})
+    last = {key: value for key, value in records[-1].items() if key != "round"}
+    return last | {"rounds": records, "loss": sum(row["mapper_bce"] for row in records) / rounds}
+
+
+@torch.no_grad()
 def validate(data, networks, options):
     networks.eval()
+    if networks.feedback_rounds:
+        try:
+            return _validate_turbo(data, networks, options)
+        finally:
+            networks.train()
     adapter = networks.components.adapter
     multi_user = adapter.layout_version == 2
     counts = ErrorCounts()
@@ -230,7 +302,39 @@ def _formal_training(options):
     return not options.overfit and not set(options.stage_overrides) - RESOURCE_OVERRIDES
 
 
+def _speed_values(batch):
+    if batch.speed_mps is None:
+        return np.full(batch.labels.tb_bits.shape[:2], np.nan, dtype="<f4")
+    return batch.speed_mps.cpu().numpy().astype("<f4", copy=False)
+
+
+def _open_speed_trace(output, frame_count, users):
+    path = output / TRAIN_SPEED_FILE
+    offset = frame_count * users * np.dtype("<f4").itemsize
+    size = path.stat().st_size if path.exists() else 0
+    if size < offset:
+        raise ValueError("Training speed trace is shorter than the committed checkpoint")
+    stream = path.open("r+b" if path.exists() else "w+b")
+    # A crash can leave a trace suffix from updates that are absent from last.pt.
+    stream.truncate(offset)
+    stream.seek(offset)
+    return stream
+
+
+def _save_validation_speeds(data, options, output):
+    total = options.overfit_config.frames if options.overfit else options.validation_frames
+    arrays = [_speed_values(data.batch(0, offset, min(options.batch_size, total - offset), validation=True))
+              for offset in range(0, total, options.batch_size)]
+    save_npz(output / VALIDATION_SPEED_FILE, frame_ids=np.arange(total), speed_mps=np.concatenate(arrays))
+
+
 def _overfit_passed(metrics, options):
+    if "rounds" in metrics:
+        rounds = metrics["rounds"]
+        if not all(ue["feedback_nonfinite_frames"] == 0 and ue["feedback_mean_power"] > 0
+                   for ue in rounds[1]["per_ue"]):
+            return False
+        metrics = rounds[-1]
     if options.mcs_index != 9 and (metrics["crc_failures"] != 0 or
                                   any(ue["crc_failures"] for ue in metrics["per_ue"])):
         return False
@@ -251,19 +355,23 @@ def _md_fixture_passed(fixture, steps):
         for record, expected_step in ((initial, 0), (final, steps)))
 
 
-def _write_md_history(output, row):
+def _write_validation_history(output, row):
     """Publish the latest checkpoint's validation row once, including after recovery."""
     path = output / "history.jsonl"
     history = path.read_text() if path.exists() else ""
     if history:
         last_step = json.loads(history.splitlines()[-1])["step"]
         if last_step > row["step"]:
-            raise ValueError("MD validation history is ahead of the checkpoint")
+            raise ValueError("Validation history is ahead of the checkpoint")
         if last_step == row["step"]:
             return
     temporary = path.with_suffix(".jsonl.tmp")
     temporary.write_text(history + json.dumps(row, allow_nan=False) + "\n")
     os.replace(temporary, path)
+
+
+# Keep the MD history hook used by its recovery checks.
+_write_md_history = _write_validation_history
 
 
 # Files written while a run is set up, before its step-0 checkpoint; `.tmp` marks an interrupted publish.
@@ -317,6 +425,10 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
     stage = STAGES[options.stage]
     model, codec, networks = build_training(experiment, device, options)
     is_md = networks.md is not None
+    feedback = feedback_contract(experiment.model.outer) if networks.feedback_rounds else None
+    mobility = mobility_identity((options.overfit_config.channel,) if options.overfit else options.data.channels)
+    record_validation = is_md or bool(feedback) or bool(mobility)
+    write_history = _write_md_history if is_md else _write_validation_history
     md_fixture = {} if is_md and options.overfit else None
     layout_id = model.components.adapter.layout_id
     if codec is None:
@@ -339,7 +451,8 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
     stage_config = {item.name: option_values[item.name] for item in fields(StageConfig)}
     model_keys = CHECKPOINT_NETWORKS if is_md else ("outer", "inner")
     model_config = {key: getattr(experiment.model, key) for key in model_keys}
-    model_config = {key: asdict(value) if value is not None else None for key, value in model_config.items()}
+    model_config = {key: (value.to_dict() if key == "outer" else asdict(value)) if value is not None else None
+                    for key, value in model_config.items()}
     checkpoint_models = {key: model_config[key] for key in stage.networks}
     signature = {"label": experiment.label, "stage": options.stage,
                  "stage_config": stage_config, "model_config": model_config,
@@ -351,6 +464,10 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
     if is_md:
         contract = md_contract(networks.md.config)
         signature["md_contract"] = contract
+    if feedback:
+        signature["feedback_contract"] = feedback
+    if mobility:
+        signature["mobility"] = mobility
     if md_fixture is not None:
         signature["fixture_bce_llr_scale"] = MD_FIXTURE_LLR_SCALE
         md_fixture.update(bce_llr_scale=MD_FIXTURE_LLR_SCALE, frames=options.overfit_config.frames,
@@ -459,6 +576,8 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
     if is_md:
         status.update(md_contract=contract, trainable_parameters=sum(p.numel() for p in networks.parameters()
                                                                      if p.requires_grad))
+    if feedback:
+        status["feedback_contract"] = feedback
     if md_fixture is not None:
         status.update(md_fixture=md_fixture, overfit_passed=False)
     # The identity is published before any other file, so a restart can always check it.
@@ -477,6 +596,7 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
         status["validation"] = metrics
     step = start_step
     validated_step = start_step if not is_md or validation_record is not None else None
+    speed_stream = None
 
     def validation_due():
         if md_fixture is not None:
@@ -485,6 +605,9 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
 
     def save(improved_score=None):
         nonlocal best_score, stale
+        if speed_stream is not None:
+            speed_stream.flush()
+            os.fsync(speed_stream.fileno())
         value = {"format_version": 2, "stage": options.stage, "model_kind": options.stage,
                  "model_config": checkpoint_models, "signature": signature,
                  "layout_id": layout_id, **binding,
@@ -501,6 +624,8 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
         if is_md:
             value["md_contract"] = contract
             value["initial_validation"] = initial_validation
+        if feedback:
+            value["feedback_contract"] = feedback
         if md_fixture is not None:
             value["md_fixture"] = md_fixture
         if improved_score is not None:
@@ -530,6 +655,8 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
     def commit_validation():
         nonlocal metrics, validation_record, initial_validation, validated_step, stale
         metrics = run_validation(networks)
+        if mobility and not (output / VALIDATION_SPEED_FILE).exists():
+            _save_validation_speeds(data, options, output)
         if md_fixture is not None:
             endpoint = "initial" if step == 0 else "final"
             record = md_fixture[endpoint] = {"step": step, "per_ue": metrics["per_ue"], "finite": metrics["finite"]}
@@ -541,9 +668,9 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
             finally:
                 networks.zero_grad(set_to_none=True)
         validation_record = {"step": step, "metrics": metrics}
-        if is_md:
+        if record_validation:
             validation_record["elapsed_seconds"] = previous_elapsed + time.monotonic() - started
-            if step == 0:
+            if is_md and step == 0:
                 initial_validation = validation_record
         score = tuple(metrics[key] for key in stage.score_metrics)
         if best_score is None or score < tuple(best_score):
@@ -553,8 +680,8 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
             save()
         validated_step = step
         row = validation_row(validation_record)
-        if is_md:
-            _write_md_history(output, row)
+        if record_validation:
+            write_history(output, row)
         else:
             with (output / "history.jsonl").open("a") as stream:
                 stream.write(json.dumps(row) + "\n")
@@ -568,8 +695,12 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
         if not resume:
             # The first validation can fail to commit, even on a one-step run.
             save()
-        if is_md and validation_record is not None:
-            _write_md_history(output, validation_row(validation_record))
+        if mobility:
+            speed_stream = _open_speed_trace(output, start_step * options.batch_size, model.components.adapter.num_tx)
+            status["training_speeds"] = {"path": TRAIN_SPEED_FILE, "dtype": "<f4",
+                                         "axes": ["training_frame", "ue"]}
+        if record_validation and validation_record is not None:
+            write_history(output, validation_row(validation_record))
         if is_md and step in (0, options.steps) and validation_record is None:
             commit_validation()
         while step < options.steps:
@@ -585,6 +716,8 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
                 break
             networks.train()
             microbatch = optimizer_step(data, networks, optimizer, options, step, microbatch)
+            if speed_stream is not None:
+                speed_stream.write(_speed_values(data.batch(step, 0, options.batch_size)).tobytes())
             step += 1
             if validation_due():
                 commit_validation()
@@ -616,6 +749,12 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
         status.update(step=step, elapsed_seconds=previous_elapsed + time.monotonic() - started)
         if config.system.layout_version == 2 and status["status"] == "completed":
             status["last_checkpoint_sha256"] = sha256(output / "last.pt")
+        if speed_stream is not None:
+            status["training_speeds"].update(frames=step * options.batch_size,
+                                             sha256=sha256(output / TRAIN_SPEED_FILE))
+            validation_speeds = output / VALIDATION_SPEED_FILE
+            if validation_speeds.exists():
+                status["validation_speeds"] = {"path": VALIDATION_SPEED_FILE, "sha256": sha256(validation_speeds)}
         write_json(output / "manifest.json", status)
         return status
     except BaseException as exc:
@@ -628,5 +767,7 @@ def _train(experiment, device, options, output, root, resume, allow_source_chang
         write_json(output / "manifest.json", status)
         raise
     finally:
+        if speed_stream is not None:
+            speed_stream.close()
         for sig, handler in old_handlers.items():
             signal.signal(sig, handler)
