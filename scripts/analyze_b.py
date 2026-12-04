@@ -68,7 +68,7 @@ def _stats_path(topology):
     return ROOT / "configs/channel_stats" / f"tdl_a_100ns_3mps_{topology}.npz"
 
 
-def _dataset_contract(dataset, testset, config, *, smoke, high_snrs=HIGH_SNRS):
+def _dataset_contract(dataset, testset, config, *, smoke, high_snrs=HIGH_SNRS, high_channels=("double-tdl",)):
     from fm_receiver.channels import mu_channel_identity
 
     manifest = shards.read_manifest(dataset)
@@ -78,12 +78,14 @@ def _dataset_contract(dataset, testset, config, *, smoke, high_snrs=HIGH_SNRS):
     points = [(point["channel"], point["snr_db"]) for point in manifest["points"]]
     selected = set(points)
     if smoke:
-        double_high = {snr for channel, snr in selected if channel == "double-tdl" and snr in high_snrs}
+        high = [{snr for channel, snr in selected if channel == scene and snr in high_snrs}
+                for scene in high_channels]
         if (not selected <= set(grid) or selected == set(grid)
-                or {channel for channel, _ in selected} != set(CHANNELS)
-                or any(sum(channel == scene for channel, _ in points) < 2 for scene in CHANNELS[:2])
-                or not double_high or not double_high <= {snr for channel, snr in selected if channel == "tdl-a"}):
-            raise ValueError("Smoke analysis needs all three channels and matching high-SNR TDL-A/Double-TDL points")
+                or {channel for channel, _ in selected} != set(testset.channels)
+                or any(sum(channel == scene for channel, _ in points) < 2 for scene in ("tdl-a", "tdl-c300"))
+                or any(not snrs for snrs in high)
+                or len(high_channels) == 1 and not high[0] <= {snr for c, snr in selected if c == "tdl-a"}):
+            raise ValueError("Smoke analysis needs all configured channels and the high-SNR window")
         testset = replace(testset, frames_per_point=4)
     elif points != grid:
         raise ValueError("Expected the formal 33-point grid per channel")

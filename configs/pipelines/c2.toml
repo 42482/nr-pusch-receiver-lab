@@ -1,0 +1,216 @@
+name = "c2"
+max_hours = 96.0
+job_max_hours = 12.0
+
+[matrix]
+topology = ["u1r4", "u2r4"]
+seed = [42, 43]
+
+[environments.main]
+python = ".conda/fm-receiver/bin/python"
+
+[[jobs]]
+name = "testset_{topology}"
+command = ["scripts/make_dataset.py",
+           "--testset", "{root}/configs/testsets/c2_{topology}_test.toml",
+           "--output", "{output}",
+           "--device", "cuda:0"]
+resume_when = "manifest.json"
+smoke_args = ["--frames-per-point", "4", "--points", "tdl-a:-6,tdl-a:4,tdl-a:10,tdl-a-fast:6,tdl-a-fast:8,tdl-a-fast:10,tdl-c300:-6,tdl-c300:4,tdl-c300:10,double-tdl:6,double-tdl:8,double-tdl:10"]
+
+[[jobs]]
+name = "b1mob_gate_{topology}_{seed}"
+command = ["scripts/train.py",
+           "--experiment", "{root}/configs/experiments/b1_mob_{topology}.toml",
+           "--stage", "outer",
+           "--seed", "{seed}",
+           "--output", "{output}",
+           "--max-hours", "{job_hours}",
+           "--overfit"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+
+[[jobs]]
+name = "b1mob_train_{topology}_{seed}"
+deps = ["b1mob_gate_{topology}_{seed}"]
+command = ["scripts/train.py",
+           "--experiment", "{root}/configs/experiments/b1_mob_{topology}.toml",
+           "--stage", "outer",
+           "--seed", "{seed}",
+           "--output", "{output}",
+           "--max-hours", "{job_hours}"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_args = ["--steps", "1", "--validation-frames", "4"]
+
+[[jobs]]
+name = "b1mob_check_{topology}_{seed}"
+gpu = false
+deps = ["b1mob_train_{topology}_{seed}"]
+command = ["scripts/check_training.py",
+           "--b1", "{job:b1mob_train_{topology}_{seed}}",
+           "--b1-c2", "mob",
+           "--topology", "{topology}",
+           "--seed", "{seed}",
+           "--output", "{output}"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "b1turbo_gate_{topology}_{seed}"
+command = ["scripts/train.py",
+           "--experiment", "{root}/configs/experiments/b1_turbo_{topology}.toml",
+           "--stage", "outer",
+           "--seed", "{seed}",
+           "--output", "{output}",
+           "--max-hours", "{job_hours}",
+           "--overfit"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+
+[[jobs]]
+name = "b1turbo_train_{topology}_{seed}"
+deps = ["b1turbo_gate_{topology}_{seed}"]
+command = ["scripts/train.py",
+           "--experiment", "{root}/configs/experiments/b1_turbo_{topology}.toml",
+           "--stage", "outer",
+           "--seed", "{seed}",
+           "--output", "{output}",
+           "--max-hours", "{job_hours}"]
+resume_when = "last.pt"
+resume_args = ["--resume"]
+smoke_args = ["--steps", "1", "--validation-frames", "4"]
+
+[[jobs]]
+name = "b1turbo_check_{topology}_{seed}"
+gpu = false
+deps = ["b1turbo_train_{topology}_{seed}"]
+command = ["scripts/check_training.py",
+           "--b1", "{job:b1turbo_train_{topology}_{seed}}",
+           "--b1-c2", "turbo",
+           "--topology", "{topology}",
+           "--seed", "{seed}",
+           "--output", "{output}"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "import_m5_{topology}_{seed}"
+gpu = false
+local_only = true
+command = ["scripts/import_m5_weights.py",
+           "--b1-only",
+           "--source", "{root}/results/runs/mu_baseline_formal",
+           "--topology", "{topology}",
+           "--seed", "{seed}",
+           "--output", "{output}"]
+
+[[jobs]]
+name = "eval_{topology}_base"
+deps = ["testset_{topology}"]
+command = ["scripts/evaluate.py",
+           "--dataset", "{job:testset_{topology}}",
+           "--output", "{output}",
+           "--device", "cuda:0",
+           "--stop", "fixed",
+           "--per-frame",
+           "--column", "topology={topology}",
+           "--receiver", "b0=b0",
+           "--receiver", "robust-lmmse=classical:ce=lmmse-robust,det=lmmse",
+           "--receiver", "genie-lmmse=classical:ce=genie,det=lmmse",
+           "--receiver", "oracle-data=oracle-data"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+smoke_args = ["--frames-per-point", "4"]
+
+[[jobs]]
+name = "eval_{topology}_t2"
+deps = ["testset_{topology}"]
+command = ["scripts/evaluate.py",
+           "--dataset", "{job:testset_{topology}}",
+           "--output", "{output}",
+           "--device", "cuda:0",
+           "--stop", "fixed",
+           "--per-frame",
+           "--column", "topology={topology}",
+           "--receiver", "t2=turbo:variant=t2,iterations=4",
+           "--receiver", "t2-2d=turbo:variant=t2-2d,iterations=4"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+smoke_args = ["--frames-per-point", "4"]
+
+[[jobs]]
+name = "eval_{topology}_t3"
+deps = ["testset_{topology}"]
+command = ["scripts/evaluate.py",
+           "--dataset", "{job:testset_{topology}}",
+           "--output", "{output}",
+           "--device", "cuda:0",
+           "--stop", "fixed",
+           "--per-frame",
+           "--column", "topology={topology}",
+           "--receiver", "t3=turbo:variant=t3,iterations=4",
+           "--receiver", "t3-2d=turbo:variant=t3-2d,iterations=4",
+           "--receiver", "genie-t1=turbo:variant=genie-t1,iterations=4"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+smoke_args = ["--frames-per-point", "4"]
+
+[[jobs]]
+name = "eval_{topology}_{seed}_neural"
+deps = ["testset_{topology}", "import_m5_{topology}_{seed}", "b1mob_check_{topology}_{seed}", "b1turbo_check_{topology}_{seed}", "b1mob_train_{topology}_{seed}", "b1turbo_train_{topology}_{seed}"]
+command = ["scripts/evaluate.py",
+           "--dataset", "{job:testset_{topology}}",
+           "--output", "{output}",
+           "--device", "cuda:0",
+           "--stop", "fixed",
+           "--per-frame",
+           "--column", "topology={topology}",
+           "--column", "training_seed={seed}",
+           "--receiver", "b1=b1:checkpoint={job:import_m5_{topology}_{seed}}/b1/last.pt",
+           "--receiver", "b1mob=b1:checkpoint={job:b1mob_train_{topology}_{seed}}/last.pt",
+           "--receiver", "b1t=b1-turbo:checkpoint={job:b1turbo_train_{topology}_{seed}}/last.pt"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+smoke_args = ["--frames-per-point", "4"]
+
+[[jobs]]
+name = "analyze_{topology}"
+gpu = false
+local_only = true
+deps = ["testset_{topology}", "eval_{topology}_base", "eval_{topology}_t2", "eval_{topology}_t3", "eval_{topology}_42_neural", "eval_{topology}_43_neural", "import_m5_{topology}_42", "b1mob_check_{topology}_42", "b1turbo_check_{topology}_42", "import_m5_{topology}_43", "b1mob_check_{topology}_43", "b1turbo_check_{topology}_43"]
+command = ["scripts/analyze_c2.py",
+           "--output", "{output}",
+           "--topology", "{topology}",
+           "--dataset", "{job:testset_{topology}}",
+           "--eval-base", "{job:eval_{topology}_base}",
+           "--eval-t2", "{job:eval_{topology}_t2}",
+           "--eval-t3", "{job:eval_{topology}_t3}",
+           "--eval-42", "{job:eval_{topology}_42_neural}",
+           "--eval-43", "{job:eval_{topology}_43_neural}",
+           "--m5-42", "{job:import_m5_{topology}_42}",
+           "--mob-42", "{job:b1mob_check_{topology}_42}",
+           "--turbo-42", "{job:b1turbo_check_{topology}_42}",
+           "--m5-43", "{job:import_m5_{topology}_43}",
+           "--mob-43", "{job:b1mob_check_{topology}_43}",
+           "--turbo-43", "{job:b1turbo_check_{topology}_43}"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "report"
+gpu = false
+local_only = true
+deps = ["analyze_u1r4", "analyze_u2r4"]
+command = ["scripts/report.py",
+           "--output", "{output}",
+           "--wide",
+           "--analysis", "{job:analyze_u1r4}",
+           "--analysis", "{job:analyze_u2r4}",
+           "{job:eval_u1r4_base}",
+           "{job:eval_u1r4_t2}",
+           "{job:eval_u1r4_t3}",
+           "{job:eval_u1r4_42_neural}",
+           "{job:eval_u1r4_43_neural}",
+           "{job:eval_u2r4_base}",
+           "{job:eval_u2r4_t2}",
+           "{job:eval_u2r4_t3}",
+           "{job:eval_u2r4_42_neural}",
+           "{job:eval_u2r4_43_neural}"]

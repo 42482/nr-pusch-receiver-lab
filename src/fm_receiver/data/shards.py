@@ -5,6 +5,7 @@ from dataclasses import asdict
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -350,10 +351,50 @@ def read_channel_shard(directory, manifest, shard, obs):
     return h
 
 
-def dataset(path, with_labels=False):
+def parse_points(value):
+    try:
+        points = tuple((channel, float(snr)) for channel, snr in
+                       (item.split(":") for item in value.split(",")))
+    except ValueError as exc:
+        raise ValueError("Expected points in channel:snr form, separated by commas") from exc
+    if any(not channel or not math.isfinite(snr) for channel, snr in points):
+        raise ValueError("Every point needs a channel and a finite SNR")
+    return points
+
+
+def select_points(available, points):
+    available = tuple(available)
+    if points is None:
+        return available
+    wanted = set(points)
+    if not wanted or wanted - set(available):
+        raise ValueError(f"Empty point selection or unknown points: {sorted(wanted - set(available))}")
+    return tuple(point for point in available if point in wanted)
+
+
+def point_prefixes(manifest, points, frames_per_point):
+    """Map observation shards to the consumed prefix length for fixed point selections."""
+    if type(frames_per_point) is not int or frames_per_point <= 0:
+        raise ValueError("Expected a positive frame prefix")
+    remaining = dict.fromkeys(points, frames_per_point)
+    plan = {}
+    for entry in manifest["shards"]:
+        point = entry.get("channel"), entry.get("snr_db")
+        if remaining.get(point, 0):
+            size = min(remaining[point], entry["frames"])
+            remaining[point] -= size
+            plan[entry["observations"]] = size
+    if not plan or any(remaining.values()):
+        raise ValueError("Dataset shard coverage is shorter than the requested point prefixes")
+    return plan
+
+
+def dataset(path, with_labels=False, *, observations=None):
     manifest = read_manifest(path)
     all_ids = set()
     for shard in manifest["shards"]:
+        if observations is not None and shard["observations"] not in observations:
+            continue
         obs, truth = read_shard(path, manifest, shard, with_labels)
         ids = obs["frame_ids"].tolist()
         if not all_ids.isdisjoint(ids):

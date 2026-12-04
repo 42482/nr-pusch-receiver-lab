@@ -1,0 +1,320 @@
+name = "nrx_long"
+max_hours = 96.0
+job_max_hours = 12.0
+
+[matrix]
+mcs = [9, 16, 22]
+seed = [42, 43]
+checkpoint = ["best", "anchor40k", "last"]
+
+[environments.main]
+python = ".conda/fm-receiver/bin/python"
+
+[environments.nrx]
+python = ".conda/nrx-reference/bin/python"
+path_prepend = [".conda/nrx-reference/lib/python3.10/site-packages/nvidia/cuda_nvcc/bin"]
+variables = { XLA_FLAGS = "--xla_gpu_cuda_data_dir={root}/.conda/nrx-reference/lib/python3.10/site-packages/nvidia/cuda_nvcc" }
+
+[[jobs]]
+name = "nrx_prepare_mcs{mcs}"
+gpu = false
+local_only = true
+requires = ["nrx"]
+command = ["scripts/nrx_prepare.py",
+           "--experiment", "{root}/configs/experiments/nrx_mu_long_mcs{mcs}_u2r4.toml",
+           "--output", "{output}/experiment.json",
+           "--portable"]
+
+# The frozen archives are already on the controller. Import verifies them in place.
+[[jobs]]
+name = "import_data_mcs9_{seed}"
+gpu = false
+local_only = true
+deps = ["nrx_prepare_mcs9"]
+command = ["scripts/import_nrx_cycle_data.py",
+           "--experiment", "{job:nrx_prepare_mcs9}/experiment.json",
+           "--training", "{root}/results/runs/mu_baseline_formal/jobs/nrx_train_data_u2r4_{seed}/output",
+           "--validation", "{root}/results/runs/mu_baseline_formal/jobs/nrx_validation_u2r4/output",
+           "--seed", "{seed}",
+           "--output", "{output}"]
+
+[[jobs]]
+name = "nrx_long_train_mcs9_{seed}"
+local_only = true
+environment = "nrx"
+deps = ["nrx_prepare_mcs9", "import_data_mcs9_{seed}"]
+command = ["scripts/nrx_worker.py",
+           "train",
+           "--experiment", "{job:nrx_prepare_mcs9}/experiment.json",
+           "--dataset", "{root}/results/runs/mu_baseline_formal/jobs/nrx_train_data_u2r4_{seed}/output",
+           "--validation", "{root}/results/runs/mu_baseline_formal/jobs/nrx_validation_u2r4/output",
+           "--seed", "{seed}",
+           "--output", "{output}",
+           "--max-hours", "{job_hours}"]
+resume_when = "resume.json"
+resume_args = ["--resume"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "check_cycle_mcs9_{seed}"
+gpu = false
+local_only = true
+deps = ["nrx_prepare_mcs9", "nrx_long_train_mcs9_{seed}"]
+command = ["scripts/nrx_worker.py",
+           "check-cycle",
+           "--experiment", "{job:nrx_prepare_mcs9}/experiment.json",
+           "--checkpoint-dir", "{job:nrx_long_train_mcs9_{seed}}",
+           "--seed", "{seed}",
+           "--output", "{output}"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "predict_mcs9_{seed}_{checkpoint}"
+local_only = true
+environment = "nrx"
+deps = ["nrx_prepare_mcs9", "nrx_long_train_mcs9_{seed}", "check_cycle_mcs9_{seed}"]
+command = ["scripts/nrx_worker.py",
+           "predict",
+           "--experiment", "{job:nrx_prepare_mcs9}/experiment.json",
+           "--dataset", "{root}/results/runs/b_detect_formal/jobs/testset_u2r4/output",
+           "--checkpoint-dir", "{job:nrx_long_train_mcs9_{seed}}",
+           "--checkpoint", "{checkpoint}",
+           "--seed", "{seed}",
+           "--output", "{output}"]
+smoke_args = ["--smoke", "--points", "tdl-a:-6,tdl-a:4,tdl-a:10,tdl-c300:-6,tdl-c300:4,tdl-c300:10,double-tdl:6,double-tdl:8,double-tdl:10", "--frames-per-point", "4"]
+
+[[jobs]]
+name = "eval_mcs9_{seed}_{checkpoint}"
+local_only = true
+deps = ["predict_mcs9_{seed}_{checkpoint}"]
+command = ["scripts/evaluate.py",
+           "--dataset", "{root}/results/runs/b_detect_formal/jobs/testset_u2r4/output",
+           "--dataset-reference", "{root}/results/runs/b_detect_formal/jobs/eval_u2r4_{seed}/output/manifest.json",
+           "--stop", "fixed",
+           "--per-frame",
+           "--device", "cuda:0",
+           "--output", "{output}",
+           "--receiver", "nrx=nrx:predictions={job:predict_mcs9_{seed}_{checkpoint}}",
+           "--column", "mcs_index=9",
+           "--column", "training_seed={seed}",
+           "--column", "checkpoint_selection={checkpoint}",
+           "--column", "topology=u2r4"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+smoke_args = ["--frames-per-point", "4", "--points", "tdl-a:-6,tdl-a:4,tdl-a:10,tdl-c300:-6,tdl-c300:4,tdl-c300:10,double-tdl:6,double-tdl:8,double-tdl:10"]
+
+[[jobs]]
+name = "import_data_mcs16_{seed}"
+gpu = false
+local_only = true
+deps = ["nrx_prepare_mcs16"]
+command = ["scripts/import_nrx_cycle_data.py",
+           "--experiment", "{job:nrx_prepare_mcs16}/experiment.json",
+           "--training", "{root}/results/runs/multi_mcs_formal/jobs/nrx_train_data_mcs16_u2r4_{seed}/output",
+           "--validation", "{root}/results/runs/multi_mcs_formal/jobs/nrx_validation_mcs16_u2r4/output",
+           "--seed", "{seed}",
+           "--output", "{output}"]
+
+[[jobs]]
+name = "nrx_long_train_mcs16_{seed}"
+local_only = true
+environment = "nrx"
+deps = ["nrx_prepare_mcs16", "import_data_mcs16_{seed}"]
+command = ["scripts/nrx_worker.py",
+           "train",
+           "--experiment", "{job:nrx_prepare_mcs16}/experiment.json",
+           "--dataset", "{root}/results/runs/multi_mcs_formal/jobs/nrx_train_data_mcs16_u2r4_{seed}/output",
+           "--validation", "{root}/results/runs/multi_mcs_formal/jobs/nrx_validation_mcs16_u2r4/output",
+           "--seed", "{seed}",
+           "--output", "{output}",
+           "--max-hours", "{job_hours}"]
+resume_when = "resume.json"
+resume_args = ["--resume"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "check_cycle_mcs16_{seed}"
+gpu = false
+local_only = true
+deps = ["nrx_prepare_mcs16", "nrx_long_train_mcs16_{seed}"]
+command = ["scripts/nrx_worker.py",
+           "check-cycle",
+           "--experiment", "{job:nrx_prepare_mcs16}/experiment.json",
+           "--checkpoint-dir", "{job:nrx_long_train_mcs16_{seed}}",
+           "--seed", "{seed}",
+           "--output", "{output}"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "predict_mcs16_{seed}_{checkpoint}"
+local_only = true
+environment = "nrx"
+deps = ["nrx_prepare_mcs16", "nrx_long_train_mcs16_{seed}", "check_cycle_mcs16_{seed}"]
+command = ["scripts/nrx_worker.py",
+           "predict",
+           "--experiment", "{job:nrx_prepare_mcs16}/experiment.json",
+           "--dataset", "{root}/results/runs/multi_mcs_formal/jobs/testset_mcs16_u2r4/output",
+           "--checkpoint-dir", "{job:nrx_long_train_mcs16_{seed}}",
+           "--checkpoint", "{checkpoint}",
+           "--seed", "{seed}",
+           "--output", "{output}"]
+smoke_args = ["--smoke", "--points", "tdl-a:-1,tdl-a:9,tdl-a:15,tdl-c300:-1,tdl-c300:9,tdl-c300:15,double-tdl:11,double-tdl:13,double-tdl:15", "--frames-per-point", "4"]
+
+[[jobs]]
+name = "eval_mcs16_{seed}_{checkpoint}"
+local_only = true
+deps = ["predict_mcs16_{seed}_{checkpoint}"]
+command = ["scripts/evaluate.py",
+           "--dataset", "{root}/results/runs/multi_mcs_formal/jobs/testset_mcs16_u2r4/output",
+           "--dataset-reference", "{root}/results/runs/multi_mcs_formal/jobs/eval_mcs16_u2r4_{seed}/output/manifest.json",
+           "--stop", "fixed",
+           "--per-frame",
+           "--device", "cuda:0",
+           "--output", "{output}",
+           "--receiver", "nrx=nrx:predictions={job:predict_mcs16_{seed}_{checkpoint}}",
+           "--column", "mcs_index=16",
+           "--column", "training_seed={seed}",
+           "--column", "checkpoint_selection={checkpoint}",
+           "--column", "topology=u2r4"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+smoke_args = ["--frames-per-point", "4", "--points", "tdl-a:-1,tdl-a:9,tdl-a:15,tdl-c300:-1,tdl-c300:9,tdl-c300:15,double-tdl:11,double-tdl:13,double-tdl:15"]
+
+[[jobs]]
+name = "import_data_mcs22_{seed}"
+gpu = false
+local_only = true
+deps = ["nrx_prepare_mcs22"]
+command = ["scripts/import_nrx_cycle_data.py",
+           "--experiment", "{job:nrx_prepare_mcs22}/experiment.json",
+           "--training", "{root}/results/runs/multi_mcs_formal/jobs/nrx_train_data_mcs22_u2r4_{seed}/output",
+           "--validation", "{root}/results/runs/multi_mcs_formal/jobs/nrx_validation_mcs22_u2r4/output",
+           "--seed", "{seed}",
+           "--output", "{output}"]
+
+[[jobs]]
+name = "nrx_long_train_mcs22_{seed}"
+local_only = true
+environment = "nrx"
+deps = ["nrx_prepare_mcs22", "import_data_mcs22_{seed}"]
+command = ["scripts/nrx_worker.py",
+           "train",
+           "--experiment", "{job:nrx_prepare_mcs22}/experiment.json",
+           "--dataset", "{root}/results/runs/multi_mcs_formal/jobs/nrx_train_data_mcs22_u2r4_{seed}/output",
+           "--validation", "{root}/results/runs/multi_mcs_formal/jobs/nrx_validation_mcs22_u2r4/output",
+           "--seed", "{seed}",
+           "--output", "{output}",
+           "--max-hours", "{job_hours}"]
+resume_when = "resume.json"
+resume_args = ["--resume"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "check_cycle_mcs22_{seed}"
+gpu = false
+local_only = true
+deps = ["nrx_prepare_mcs22", "nrx_long_train_mcs22_{seed}"]
+command = ["scripts/nrx_worker.py",
+           "check-cycle",
+           "--experiment", "{job:nrx_prepare_mcs22}/experiment.json",
+           "--checkpoint-dir", "{job:nrx_long_train_mcs22_{seed}}",
+           "--seed", "{seed}",
+           "--output", "{output}"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "predict_mcs22_{seed}_{checkpoint}"
+local_only = true
+environment = "nrx"
+deps = ["nrx_prepare_mcs22", "nrx_long_train_mcs22_{seed}", "check_cycle_mcs22_{seed}"]
+command = ["scripts/nrx_worker.py",
+           "predict",
+           "--experiment", "{job:nrx_prepare_mcs22}/experiment.json",
+           "--dataset", "{root}/results/runs/multi_mcs_formal/jobs/testset_mcs22_u2r4/output",
+           "--checkpoint-dir", "{job:nrx_long_train_mcs22_{seed}}",
+           "--checkpoint", "{checkpoint}",
+           "--seed", "{seed}",
+           "--output", "{output}"]
+smoke_args = ["--smoke", "--points", "tdl-a:4,tdl-a:14,tdl-a:20,tdl-c300:4,tdl-c300:14,tdl-c300:20,double-tdl:16,double-tdl:18,double-tdl:20", "--frames-per-point", "4"]
+
+[[jobs]]
+name = "eval_mcs22_{seed}_{checkpoint}"
+local_only = true
+deps = ["predict_mcs22_{seed}_{checkpoint}"]
+command = ["scripts/evaluate.py",
+           "--dataset", "{root}/results/runs/multi_mcs_formal/jobs/testset_mcs22_u2r4/output",
+           "--dataset-reference", "{root}/results/runs/multi_mcs_formal/jobs/eval_mcs22_u2r4_{seed}/output/manifest.json",
+           "--stop", "fixed",
+           "--per-frame",
+           "--device", "cuda:0",
+           "--output", "{output}",
+           "--receiver", "nrx=nrx:predictions={job:predict_mcs22_{seed}_{checkpoint}}",
+           "--column", "mcs_index=22",
+           "--column", "training_seed={seed}",
+           "--column", "checkpoint_selection={checkpoint}",
+           "--column", "topology=u2r4"]
+resume_when = "manifest.json"
+resume_args = ["--resume"]
+smoke_args = ["--frames-per-point", "4", "--points", "tdl-a:4,tdl-a:14,tdl-a:20,tdl-c300:4,tdl-c300:14,tdl-c300:20,double-tdl:16,double-tdl:18,double-tdl:20"]
+
+[[jobs]]
+name = "analyze_nrx_long"
+gpu = false
+local_only = true
+deps = ["check_cycle_mcs9_42", "check_cycle_mcs9_43", "check_cycle_mcs16_42", "check_cycle_mcs16_43", "check_cycle_mcs22_42", "check_cycle_mcs22_43", "eval_mcs9_42_best", "eval_mcs9_42_anchor40k", "eval_mcs9_42_last", "eval_mcs9_43_best", "eval_mcs9_43_anchor40k", "eval_mcs9_43_last", "eval_mcs16_42_best", "eval_mcs16_42_anchor40k", "eval_mcs16_42_last", "eval_mcs16_43_best", "eval_mcs16_43_anchor40k", "eval_mcs16_43_last", "eval_mcs22_42_best", "eval_mcs22_42_anchor40k", "eval_mcs22_42_last", "eval_mcs22_43_best", "eval_mcs22_43_anchor40k", "eval_mcs22_43_last"]
+command = ["scripts/analyze_nrx_long.py",
+           "--output", "{output}",
+           "--archive-root", "{root}/results/runs",
+           "--check", "9:42={job:check_cycle_mcs9_42}",
+           "--check", "9:43={job:check_cycle_mcs9_43}",
+           "--check", "16:42={job:check_cycle_mcs16_42}",
+           "--check", "16:43={job:check_cycle_mcs16_43}",
+           "--check", "22:42={job:check_cycle_mcs22_42}",
+           "--check", "22:43={job:check_cycle_mcs22_43}",
+           "--eval", "9:42:best={job:eval_mcs9_42_best}",
+           "--eval", "9:42:anchor40k={job:eval_mcs9_42_anchor40k}",
+           "--eval", "9:42:last={job:eval_mcs9_42_last}",
+           "--eval", "9:43:best={job:eval_mcs9_43_best}",
+           "--eval", "9:43:anchor40k={job:eval_mcs9_43_anchor40k}",
+           "--eval", "9:43:last={job:eval_mcs9_43_last}",
+           "--eval", "16:42:best={job:eval_mcs16_42_best}",
+           "--eval", "16:42:anchor40k={job:eval_mcs16_42_anchor40k}",
+           "--eval", "16:42:last={job:eval_mcs16_42_last}",
+           "--eval", "16:43:best={job:eval_mcs16_43_best}",
+           "--eval", "16:43:anchor40k={job:eval_mcs16_43_anchor40k}",
+           "--eval", "16:43:last={job:eval_mcs16_43_last}",
+           "--eval", "22:42:best={job:eval_mcs22_42_best}",
+           "--eval", "22:42:anchor40k={job:eval_mcs22_42_anchor40k}",
+           "--eval", "22:42:last={job:eval_mcs22_42_last}",
+           "--eval", "22:43:best={job:eval_mcs22_43_best}",
+           "--eval", "22:43:anchor40k={job:eval_mcs22_43_anchor40k}",
+           "--eval", "22:43:last={job:eval_mcs22_43_last}"]
+smoke_args = ["--smoke"]
+
+[[jobs]]
+name = "report"
+gpu = false
+local_only = true
+deps = ["analyze_nrx_long"]
+command = ["scripts/report.py",
+           "--output", "{output}",
+           "--wide",
+           "--analysis", "{job:analyze_nrx_long}",
+           "{job:eval_mcs9_42_best}",
+           "{job:eval_mcs9_42_anchor40k}",
+           "{job:eval_mcs9_42_last}",
+           "{job:eval_mcs9_43_best}",
+           "{job:eval_mcs9_43_anchor40k}",
+           "{job:eval_mcs9_43_last}",
+           "{job:eval_mcs16_42_best}",
+           "{job:eval_mcs16_42_anchor40k}",
+           "{job:eval_mcs16_42_last}",
+           "{job:eval_mcs16_43_best}",
+           "{job:eval_mcs16_43_anchor40k}",
+           "{job:eval_mcs16_43_last}",
+           "{job:eval_mcs22_42_best}",
+           "{job:eval_mcs22_42_anchor40k}",
+           "{job:eval_mcs22_42_last}",
+           "{job:eval_mcs22_43_best}",
+           "{job:eval_mcs22_43_anchor40k}",
+           "{job:eval_mcs22_43_last}"]

@@ -2,7 +2,6 @@
 
 from dataclasses import asdict
 import json
-import math
 from pathlib import Path
 import time
 
@@ -10,6 +9,7 @@ import numpy as np
 import torch
 
 from . import shards
+from .shards import parse_points as parse_points, select_points as select_points
 from ..channels import mu_channel_identity
 from ..config.schema import LEGACY_CHANNELS
 from ..e2e_model import E2EModel
@@ -20,27 +20,6 @@ from ..training.data import TrainingData
 from ..training.stages import TrainOptions
 
 TRAINING_KINDS = ("overfit", "train", "validation")
-
-
-def parse_points(value):
-    try:
-        points = tuple((channel, float(snr)) for channel, snr in
-                       (item.split(":") for item in value.split(",")))
-    except ValueError as exc:
-        raise ValueError("Expected points in channel:snr form, separated by commas") from exc
-    if any(not channel or not math.isfinite(snr) for channel, snr in points):
-        raise ValueError("Every point needs a channel and a finite SNR")
-    return points
-
-
-def select_points(available, points):
-    available = tuple(available)
-    if points is None:
-        return available
-    wanted = set(points)
-    if not wanted or wanted - set(available):
-        raise ValueError(f"Empty point selection or unknown points: {sorted(wanted - set(available))}")
-    return tuple(point for point in available if point in wanted)
 
 
 def _system_metadata(config, device):

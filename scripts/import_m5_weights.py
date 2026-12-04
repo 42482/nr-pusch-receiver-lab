@@ -29,8 +29,9 @@ def _copy_verified(source, destination, digest):
 
 
 def import_weights(source, experiment_path, topology, seed, output):
-    source, experiment_path = Path(source).resolve(), Path(experiment_path)
-    output = output_path(output, source, experiment_path)
+    source = Path(source).resolve()
+    experiment_path = Path(experiment_path) if experiment_path is not None else None
+    output = output_path(output, source, *([experiment_path] if experiment_path else []))
     job_dirs = {kind: source / "jobs" / f"{kind}_{topology}_{seed}" / "output"
                 for kind in ("b1_train", "nrx_train", "train_check")}
     check_path = job_dirs["train_check"] / "manifest.json"
@@ -42,6 +43,8 @@ def import_weights(source, experiment_path, topology, seed, output):
             or check.get("formal_training") is not True or check.get("diagnostic")
             or check.get("formal") is False):
         raise ValueError("M5 train_check must identify a formal completed step 40000 for this topology and seed")
+    if experiment_path is None:
+        return _import_b1(job_dirs["b1_train"], check_path, check, check_digest, source, output)
     nrx = check["nrx"]
     checkpoint = nrx["checkpoint_identity"]
     tf_hashes = checkpoint["file_sha256"]
@@ -107,10 +110,43 @@ def import_weights(source, experiment_path, topology, seed, output):
         return result
 
 
+def _import_b1(source, check_path, check, check_digest, source_run, output):
+    from fm_receiver.training.m5 import check_b1_training
+
+    digest = check["b1_last_sha256"]
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("M5 train_check contains an invalid B1 SHA256")
+    with shards.empty_output(output), TemporaryDirectory(dir=output, prefix=".import-") as temporary:
+        staged = Path(temporary)
+        manifest_digest = shards.sha256(source / "manifest.json")
+        _copy_verified(source / "manifest.json", staged / "b1/manifest.json", manifest_digest)
+        _copy_verified(source / "last.pt", staged / "b1/last.pt", digest)
+        _copy_verified(check_path, staged / "train_check.json", check_digest)
+        topology, seed = check["topology"], check["training_seed"]
+        manifest, signature, actual = check_b1_training(staged / "b1", topology, seed)
+        expected, _ = load_experiment(ROOT / f"configs/experiments/b1_mu_{topology}.toml")
+        stats = ROOT / "configs/channel_stats" / f"tdl_a_100ns_3mps_{topology}.json"
+        system = json.loads(json.dumps(expected.link.to_dict()))
+        config = json.loads(json.dumps(signature["config"]))
+        if (actual != digest or config != manifest["config"]
+                or manifest["layout_id"] != shards.read_json(stats)["layout_id"]
+                or any(config[key] != system[key] for key in ("system", "dmrs"))):
+            raise ValueError("M5 B1 checkpoint hash, layout or system differs")
+        for name in ("b1", "train_check.json"):
+            (staged / name).rename(output / name)
+        result = {key: value for key, value in check.items() if key != "nrx"}
+        result.update(source_run=str(source_run), files={"b1/last.pt": actual,
+                      "b1/manifest.json": manifest_digest, "train_check.json": check_digest})
+        shards.write_json(output / "manifest.json", result)
+        return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True, help="Completed M5 run directory on the controller")
-    parser.add_argument("--experiment", type=Path, required=True, help="Prepared portable NRX descriptor")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--experiment", type=Path, help="Prepared portable NRX descriptor")
+    mode.add_argument("--b1-only", action="store_true", help="Import only the checked B1-MU artifact")
     parser.add_argument("--topology", choices=("u1r4", "u2r4"), required=True)
     parser.add_argument("--seed", type=int, choices=(42, 43), required=True)
     parser.add_argument("--output", type=Path, required=True)

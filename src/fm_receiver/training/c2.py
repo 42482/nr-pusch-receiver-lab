@@ -17,23 +17,25 @@ from .stages import TrainOptions
 from .trainer import RESOURCE_OVERRIDES, TRAIN_SPEED_FILE, VALIDATION_SPEED_FILE
 
 
-def check_c2_training(directory, variant, topology, seed):
+def check_c2_training(directory, variant, topology, seed, *, smoke=False):
     directory = Path(directory)
     manifest = shards.read_json(directory / "manifest.json")
     label = f"b1_{variant}_{topology}"
     root = Path(__file__).resolve().parents[3]
     experiment, _ = load_experiment(root / f"configs/experiments/{label}.toml")
-    options = TrainOptions.from_experiment(experiment, "outer", seed)
+    diagnostic = {"steps": 1, "validation_frames": 4} if smoke else {}
+    options = TrainOptions.from_experiment(experiment, "outer", seed, **diagnostic)
     model = experiment.model.outer
     feedback = feedback_contract(model)
     mobility = mobility_identity(options.data.channels)
     layout_id = build_pusch(experiment.link, "cpu").adapter.layout_id
     overrides = manifest.get("options", {}).get("stage_overrides", {})
-    if (manifest.get("status") != "completed" or manifest.get("formal_training") is not True
+    if (manifest.get("status") != "completed" or manifest.get("formal_training") is not (not smoke)
             or manifest.get("step") != options.steps or manifest.get("label") != label
             or manifest.get("layout_id") != layout_id or manifest.get("seed") != seed
-            or manifest.get("feedback_contract") != feedback or set(overrides) - RESOURCE_OVERRIDES):
-        raise ValueError("C2 training must be completed with its configured topology, seed and formal budget")
+            or manifest.get("feedback_contract") != feedback
+            or {key: value for key, value in overrides.items() if key not in RESOURCE_OVERRIDES} != diagnostic):
+        raise ValueError("C2 training must be completed with its configured topology, seed and budget")
     digest = manifest.get("last_checkpoint_sha256")
     if not digest:
         raise ValueError("C2 training is missing the committed last.pt SHA256")
@@ -58,7 +60,8 @@ def check_c2_training(directory, variant, topology, seed):
         raise ValueError("C2 checkpoint step, model configuration or data identity differs")
     validation = checkpoint["validation"]
     history = [json.loads(line) for line in (directory / "history.jsonl").read_text().splitlines()]
-    if ([row["step"] for row in history] != list(range(options.eval_interval, options.steps + 1, options.eval_interval))
+    schedule = sorted(set(range(options.eval_interval, options.steps + 1, options.eval_interval)) | {options.steps})
+    if ([row["step"] for row in history] != schedule
             or validation["step"] != options.steps or validation["metrics"] != manifest.get("validation")
             or history[-1] != {"step": options.steps, "elapsed_seconds": validation["elapsed_seconds"],
                                **validation["metrics"]}):
@@ -84,5 +87,6 @@ def check_c2_training(directory, variant, topology, seed):
             or any(not ((values >= 0) & (values <= 40)).all() for values in (training, validation["speed_mps"]))):
         raise ValueError("C2 recorded training or validation speeds differ from the mobility contract")
     return {"status": "completed", "label": label, "training_seed": seed, "step": options.steps,
-            "formal_training": True, "layout_id": layout_id, "last_checkpoint_sha256": actual,
-            "feedback_contract": feedback, "validation_history_sha256": shards.sha256(directory / "history.jsonl")}
+            "formal_training": not smoke, "layout_id": layout_id, "last_checkpoint_sha256": actual,
+            "feedback_contract": feedback, "validation_history_sha256": shards.sha256(directory / "history.jsonl"),
+            "validation_speed_sha256": val_trace["sha256"], **({"diagnostic": True, "formal": False} if smoke else {})}

@@ -20,7 +20,8 @@ import numpy as np
 from ..config.schema import require_nrx_layout
 from ..config.pusch import V2_MCS, validate_v2_codec
 from ..data.shards import (MU_LAYOUT_FIELDS, Reader, dataset, empty_output, load_npz, pusch_identity, read_json, read_manifest,
-                           require_legacy_manifest, save_npz, sha256, verify_file, write_json, writer_lock)
+                           parse_points, point_prefixes, require_legacy_manifest, save_npz, select_points, sha256,
+                           verify_file, write_json, writer_lock)
 from ..evaluation.metrics import ue_labels
 from ..paths import output_path, require_empty_output
 from ..provenance import changed_files
@@ -28,6 +29,10 @@ from .environment import validate
 from .experiment import (CYCLE_ANCHOR, CYCLE_FRAMES, CYCLE_PROTOCOL, CYCLE_TRAINING, TOPOLOGY_FIELDS,
                          cycle_config, experiment_fingerprint, implementation_record,
                          validate_source_change)
+
+SMOKE_CYCLE_STEPS = 3
+SMOKE_CYCLE_ANCHOR = 2
+SMOKE_VALIDATION_FRAMES = 4
 
 
 def configure(root, seed, device):
@@ -221,7 +226,10 @@ def environment(tf):
             "torch_imported": "torch" in sys.modules}
 
 
-def predict_dataset(frontend, path, output, checkpoint_id, implementation, *, training=None):
+def predict_dataset(frontend, path, output, checkpoint_id, implementation, *, training=None, coverage=None):
+    plan = None
+    if coverage is not None:
+        plan = point_prefixes(read_manifest(path), coverage["points"], coverage["frames_per_point"])
     if getattr(frontend, "layout_version", 1) == 2 and "pusch" in frontend.layout:
         dataset_manifest = read_manifest(path)
         if (dataset_manifest["layout_id"] != frontend.layout_id
@@ -235,21 +243,25 @@ def predict_dataset(frontend, path, output, checkpoint_id, implementation, *, tr
         manifest.update(frontend.layout)
     if training is not None:
         manifest.update(training)
+    if coverage is not None:
+        manifest["coverage"] = coverage
     write_json(output / "manifest.json", manifest)
     filenames = set()
-    for shard, obs, _ in dataset(path):
+    batches = dataset(path) if plan is None else dataset(path, observations=plan)
+    for shard, obs, _ in batches:
+        size = len(obs["y"]) if plan is None else plan[shard["observations"]]
         stem = Path(shard["observations"]).name.removesuffix(".obs.npz")
         name, suffix = f"{stem}.llr.npz", 1
         while name in filenames:
             name = f"{stem}-{suffix}.llr.npz"
             suffix += 1
         filenames.add(name)
-        values = [frontend.predict(obs["y"][i:i + 16]).numpy() for i in range(0, len(obs["y"]), 16)]
+        values = [frontend.predict(obs["y"][i:min(i + 16, size)]).numpy() for i in range(0, size, 16)]
         llr = np.concatenate(values).astype(np.float32)
-        check_logits(frontend, llr, len(obs["y"]))
-        save_npz(output / name, frame_ids=obs["frame_ids"], layout_id=np.asarray(frontend.layout_id), llr=llr)
+        check_logits(frontend, llr, size)
+        save_npz(output / name, frame_ids=obs["frame_ids"][:size], layout_id=np.asarray(frontend.layout_id), llr=llr)
         manifest["shards"].append({"observations": shard["observations"], "predictions": name,
-                                   "sha256": sha256(output / name)})
+                                   "sha256": sha256(output / name), **({"frames": size} if plan is not None else {})})
         manifest["heartbeat_epoch"] = time.time()
         write_json(output / "manifest.json", manifest)
     manifest.update(status="completed", heartbeat_epoch=time.time())
@@ -384,6 +396,10 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
         raise ValueError(f"NRX training total frames must be a multiple of batch_size={batch_size}")
     diagnostic_datasets = [role for role, manifest in inputs.items() if manifest.get("diagnostic") is True]
     cycle = cycle_config(experiment) is not None
+    smoke = getattr(args, "smoke", False)
+    if smoke and (not cycle or args.steps is not None):
+        raise ValueError("NRX --smoke requires the cycle experiment without a step override")
+    anchor_step = SMOKE_CYCLE_ANCHOR if smoke else CYCLE_ANCHOR
     expected_inputs = {"training": ("train", CYCLE_FRAMES if cycle else options["steps"] * batch_size),
                        "validation": ("validation", options["validation_frames"])}
     dataset_mismatches = {}
@@ -407,6 +423,8 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
     if cycle:
         identity["cycle"] = validate_cycle_inputs(experiment, args.seed, identity, inputs,
                                                   overfit=args.overfit, steps=args.steps)
+    if smoke:
+        identity["smoke"] = True
     if multi_user and args.overfit:
         recorded = train_data.manifest["identity"]
         schedule = recorded.get("data", {}).get("overfit_config", {})
@@ -470,9 +488,9 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
                 raise ValueError("Restored NRX cycle step differs from its committed pointer")
             if best_path is not None:
                 verified_checkpoint(output, best_path, best_hashes)
-            if committed_step >= CYCLE_ANCHOR:
-                if checkpoint_step(anchor_path, "anchor40k") != CYCLE_ANCHOR:
-                    raise ValueError("NRX cycle is missing its 40k anchor")
+            if committed_step >= anchor_step:
+                if checkpoint_step(anchor_path, "anchor40k") != anchor_step:
+                    raise ValueError("NRX cycle is missing its configured anchor")
                 verified_checkpoint(output, anchor_path, anchor_hashes)
             _write_cycle_history(output, cycle_history)
         micro = min(micro, restored_micro)
@@ -488,6 +506,8 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
                                       "provenance": current_provenance})
     limits = args.steps or options["overfit_steps" if args.overfit else "steps"]
     interval = options["overfit_eval_interval" if args.overfit else "eval_interval"]
+    if smoke:
+        limits, interval = SMOKE_CYCLE_STEPS, 1
     started = time.monotonic()
     stopped = []
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -500,6 +520,8 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
              "diagnostic_datasets": diagnostic_datasets, "dataset_mismatches": dataset_mismatches,
              "environment": environment(tf), "model_parameters": frontend.training.count_params(),
              **implementation}
+    if smoke:
+        state.update(diagnostic=True, formal=False)
     restored_validation = None
     if pointer is not None:
         # Older pointers fall back to this record until a new pointer is committed.
@@ -530,7 +552,7 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
             best_path = str(Path(best_path).resolve().relative_to(output.resolve()))
             best_hashes = checkpoint_hashes(output / best_path, output)
             best_step = step
-        if cycle and step == CYCLE_ANCHOR and anchor_path is None:
+        if cycle and step == anchor_step and anchor_path is None:
             prefix = Path(anchor.save(checkpoint_number=step))
             anchor_path = str(prefix.resolve().relative_to(output.resolve()))
             anchor_hashes = checkpoint_hashes(prefix, output)
@@ -619,7 +641,7 @@ def _train(args, root, experiment, frontend, train_data, tf, implementation):
                 if multi_user:
                     total_loss = np.zeros(frontend.num_tx, dtype=np.float64)
                     errors = np.zeros(frontend.num_tx, dtype=np.int64)
-                frames = validation.manifest["frames"]
+                frames = SMOKE_VALIDATION_FRAMES if smoke else validation.manifest["frames"]
                 for offset in range(0, frames, micro):
                     obs, truth = validation.fetch(offset, min(micro, frames - offset))
                     if cycle:
@@ -719,13 +741,23 @@ def main(root):
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--allow-source-change", action="store_true")
     parser.add_argument("--steps", type=int)
+    parser.add_argument("--smoke", action="store_true", help="Use or accept the diagnostic cycle budget")
+    parser.add_argument("--points", type=parse_points)
+    parser.add_argument("--frames-per-point", type=int)
     parser.add_argument("--max-hours", type=float, default=8.)
     args = parser.parse_args()
+    prefix = args.points is not None or args.frames_per_point is not None
+    if prefix and (args.action != "predict" or not args.smoke or args.frames_per_point != 4):
+        parser.error("Point selection requires diagnostic prediction with --frames-per-point 4")
     if args.action == "check-cycle":
         if args.checkpoint_dir is None:
             parser.error("check-cycle requires --checkpoint-dir DIR")
-        result = check_cycle_training(args.checkpoint_dir, read_json(args.experiment), args.seed)
-        print(json.dumps(result, indent=2, allow_nan=False))
+        result = check_cycle_training(args.checkpoint_dir, read_json(args.experiment), args.seed, smoke=args.smoke)
+        if args.output is None:
+            print(json.dumps(result, indent=2, allow_nan=False))
+        else:
+            with empty_output(output_path(args.output, args.checkpoint_dir)):
+                write_json(args.output / "manifest.json", result)
         return 0
     if args.dataset is None or args.output is None:
         parser.error("probe, train and predict require --dataset and --output")
@@ -746,6 +778,10 @@ def main(root):
         parser.error("predict requires --checkpoint-dir DIR and accepts --checkpoint last|best|anchor40k")
     experiment = read_json(args.experiment)
     metadata = read_manifest(args.dataset)
+    coverage = None
+    if prefix:
+        points = select_points(((entry["channel"], entry["snr_db"]) for entry in metadata["points"]), args.points)
+        coverage = {"points": points, "frames_per_point": args.frames_per_point}
     source = Path(experiment["sources"]["upstream"])
     if not source.is_absolute():
         experiment["sources"]["upstream"] = str(args.experiment.resolve().parent / source)
@@ -774,6 +810,8 @@ def main(root):
                        "parameters": frontend.training.count_params(), **implementation})
     else:
         saved = read_json(args.checkpoint_dir / "manifest.json")
+        if bool(saved["identity"].get("smoke")) != args.smoke:
+            raise ValueError("NRX prediction mode differs from the checkpoint")
         if saved["identity"]["experiment"] != experiment_fingerprint(experiment):
             raise ValueError("Inference experiment differs from training")
         cycle = cycle_config(experiment) is not None
@@ -788,12 +826,14 @@ def main(root):
         if training is not None and training["training_seed"] != args.seed:
             raise ValueError("Prediction seed differs from the training seed")
         # Inference deliberately never opens label files.
-        first = next(dataset(args.dataset))[1]
+        observations = None if coverage is None else point_prefixes(metadata, points, args.frames_per_point)
+        first = next(dataset(args.dataset, observations=observations))[1]
         frontend.predict(first["y"][:1])
         checkpoint = tf.train.Checkpoint(model=frontend.inference)
         checkpoint.restore(str(path)).assert_existing_objects_matched().expect_partial()
         with empty_output(args.output):
-            predict_dataset(frontend, args.dataset, args.output, str(path), implementation, training=training)
+            predict_dataset(frontend, args.dataset, args.output, str(path), implementation, training=training,
+                            coverage=coverage)
     return 0
 
 
@@ -846,6 +886,8 @@ def prediction_training(saved, step, selection, name, hashes):
               "checkpoint_identity": {"prefix": name, "file_sha256": hashes}}
     if "cycle" in saved["identity"]:
         result["nrx_cycle"] = saved["identity"]["cycle"]
+    if saved["identity"].get("smoke"):
+        result.update(diagnostic=True, formal=False)
     return result
 
 
@@ -880,12 +922,13 @@ def select_checkpoint(directory, saved, selection, *, multi_user=True):
     if not multi_user:
         return path, None
     step = checkpoint_step(name, selection)
-    if cycle and (step > saved["step"] or step != (CYCLE_ANCHOR if selection == "anchor40k" else saved["best_step"])):
+    anchor_step = SMOKE_CYCLE_ANCHOR if saved["identity"].get("smoke") else CYCLE_ANCHOR
+    if cycle and (step > saved["step"] or step != (anchor_step if selection == "anchor40k" else saved["best_step"])):
         raise ValueError(f"Committed {selection} NRX cycle step differs")
     return path, prediction_training(saved, step, selection, name, hashes)
 
 
-def check_cycle_training(directory, experiment, seed):
+def check_cycle_training(directory, experiment, seed, *, smoke=False):
     """Accept either protocol endpoint and verify history, data identity and all three checkpoints."""
     directory = Path(directory)
     saved = read_json(directory / "manifest.json")
@@ -899,12 +942,17 @@ def check_cycle_training(directory, experiment, seed):
             or identity.get("experiment") != experiment_fingerprint(experiment)
             or identity.get("pusch") != expected_pusch or not identity.get("layout_id")
             or any(identity.get(role) != binding[role] for role in ("training_data", "validation_data"))
-            or saved.get("options") != options or saved.get("formal_training") is not True
+            or saved.get("options") != options or saved.get("formal_training") is not (not smoke)
+            or bool(identity.get("smoke")) != smoke
+            or bool(saved.get("diagnostic")) != smoke or (saved.get("formal") is False) != smoke
             or saved.get("diagnostic_datasets") != [] or saved.get("dataset_mismatches") != {}):
         raise ValueError("NRX cycle training identity differs from the formal protocol")
     step, reason = saved.get("step"), saved.get("stop_reason")
     cap, interval, patience = (options[key] for key in ("steps", "eval_interval", "patience"))
-    if (type(step) is not int or not CYCLE_ANCHOR <= step <= cap or step % interval
+    anchor_step = CYCLE_ANCHOR
+    if smoke:
+        cap, interval, anchor_step = SMOKE_CYCLE_STEPS, 1, SMOKE_CYCLE_ANCHOR
+    if (type(step) is not int or not anchor_step <= step <= cap or step % interval
             or step != saved.get("stop_step")
             or (saved.get("status"), reason) != (("completed", "step_limit") if step == cap else
                                                  ("early_stopped", "patience"))
@@ -930,6 +978,7 @@ def check_cycle_training(directory, experiment, seed):
             or {key: value for key, value in history[-1].items() if key != "step"} != saved.get("validation")):
         raise ValueError("NRX cycle best checkpoint or stopping decision differs from validation history")
     return {"status": "completed", "training_seed": seed, "stop_step": step, "stop_reason": reason,
-            "best_step": best_step, "best_mapper_bce": best_bce, "nrx_cycle": binding, **cycle_usage(step),
+            "best_step": best_step, "best_mapper_bce": best_bce, "nrx_cycle": binding,
+            **({"diagnostic": True, "formal": False} if smoke else {}), **cycle_usage(step),
             "checkpoints": {selection: select_checkpoint(directory, saved, selection)[1]
                             for selection in ("best", "last", "anchor40k")}}

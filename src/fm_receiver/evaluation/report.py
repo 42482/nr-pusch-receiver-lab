@@ -217,6 +217,8 @@ def build_report(directories, output, *, wide=False, analyses=()):
             raise ValueError(f"Invalid topology analysis: {directory}")
         copies[topology] = directory
         label = {"c_turbo_analysis": "turbo receiver analysis",
+                 "c2_analysis": "C2 feedback analysis",
+                 "nrx_long_analysis": "NRX training budget analysis",
                  "multi_mcs_analysis": "MCS 9, 16 and 22 comparison"}.get(manifest.get("kind"),
                                                                        "paired analysis and MD training checks")
         lines.append(f"- [{topology} {label}](analysis/{topology}/README.md)")

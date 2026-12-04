@@ -28,7 +28,7 @@ _FRAME_FIELDS = {"tb_error": np.dtype(bool), "crc_ok": np.dtype(bool), "bit_erro
 _COUNTS = ("total_blocks", "total_bits", "block_errors", "bit_errors", "crc_failures")
 
 
-def _prediction_entries(path, dataset_sha256, manifest, *, recorded=None):
+def _prediction_entries(path, dataset_sha256, manifest, *, recorded=None, points=None, frames_per_point=None):
     if recorded is None:
         recorded = shards.read_json(path / "manifest.json")
     if manifest.get("layout_version") == 2:
@@ -42,8 +42,17 @@ def _prediction_entries(path, dataset_sha256, manifest, *, recorded=None):
             or recorded.get("layout_id") != manifest["layout_id"]):
         raise ValueError("Predictions belong to another/incomplete dataset or layout")
     entries = {entry["observations"]: entry for entry in recorded["shards"]}
-    if len(entries) != len(recorded["shards"]) or set(entries) != {
-            entry["observations"] for entry in manifest["shards"]}:
+    if "coverage" in recorded:
+        if (frames_per_point is None or points is None or recorded.get("diagnostic") is not True
+                or recorded.get("formal") is not False or recorded["coverage"] != {
+                    "points": [list(point) for point in points], "frames_per_point": frames_per_point}):
+            raise ValueError("NRX prediction prefix differs from the diagnostic evaluation")
+        plan = shards.point_prefixes(manifest, points, frames_per_point)
+        if plan != {name: entry.get("frames") for name, entry in entries.items()}:
+            raise ValueError("Prediction prefix shard coverage differs")
+    elif set(entries) != {entry["observations"] for entry in manifest["shards"]}:
+        raise ValueError("Prediction shard coverage differs")
+    if len(entries) != len(recorded["shards"]):
         raise ValueError("Prediction shard coverage differs")
     return entries
 
@@ -83,7 +92,7 @@ def _point_batches(directory, entries, manifest, replay_sources, components, all
         for name, (path, predictions) in replay_sources.items():
             pred = predictions[entry["observations"]]
             file = shards.verify_file(path, pred["predictions"], pred["sha256"])
-            llr = shards.predictions(file, obs["frame_ids"], layout, layout_id)["llr"][:len(ids)]
+            llr = shards.predictions(file, obs["frame_ids"][:pred.get("frames")], layout, layout_id)["llr"][:len(ids)]
             replay = (dict(frame_ids=ids, y=y, llr=llr, layout_id=layout_id, layout=layout, no=no)
                       if multi_user else (ids, y, llr, layout_id))
             replays[name] = build_receiver("nrx", components, nrx_predictions=replay)
@@ -493,7 +502,8 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
             if predictions:
                 prediction_manifest = shards.read_json(shards.verify_file(path, "manifest.json", actual))
                 replay_sources[spec.name] = (path, _prediction_entries(
-                    path, dataset_sha256, metadata, recorded=prediction_manifest))
+                    path, dataset_sha256, metadata, recorded=prediction_manifest, points=selected,
+                    frames_per_point=frames_per_point))
                 if "nrx_cycle" in prediction_manifest:
                     record["nrx_training"] = {key: prediction_manifest[key] for key in (
                         "training_seed", "training_step", "checkpoint_selection", "checkpoint_identity", "nrx_cycle")}
@@ -539,7 +549,7 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
     if per_frame:
         identity["per_frame"] = True
     if (new_mcs or profile_detectors or mapper_metrics or has_explicit_detector_options
-            or any(spec.kind == "b1-turbo" for spec in specs)):
+            or any(record["kind"] == "b1-turbo" or "nrx_training" in record for record in records.values())):
         identity["pusch"] = shards.pusch_identity(metadata["layout"], mcs_index=mcs_index)
     if profile_detectors:
         identity["profile_detectors"] = True
