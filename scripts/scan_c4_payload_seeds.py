@@ -21,6 +21,7 @@ from scripts.check_c4_fallback import GROUPS  # noqa: E402
 from scripts.check_c4_independence import PAYLOAD_MASK, payload_seeds  # noqa: E402
 
 FROZEN_TESTSETS = {"u1r4": "b_u1r4_test", "mcs22": "mcs22_u2r4_test"}
+FALLBACK_CONFIGS = {"c4_pilot_u1r4_indep_test", "c4_pilot_mcs22_u2r4_indep_test"}
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,9 @@ def split_span(version, kind, data, overfit, run_seed, batch, frames):
 
 def configured_spans(root):
     for path in sorted((root / "configs/testsets").glob("*.toml")):
+        # These are the candidate coordinates being checked, not existing test coordinates.
+        if path.stem in FALLBACK_CONFIGS:
+            continue
         options, link, _ = load_testset(path)
         for point, (index, seed) in testset_coordinates(options).items():
             yield str(path), "test", test_span(link.system.layout_version, seed,

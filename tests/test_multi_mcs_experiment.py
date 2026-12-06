@@ -101,6 +101,13 @@ class MultiMcsConfigTests(unittest.TestCase):
         for path in sorted(testsets.glob("*.toml")):
             if path.stem not in names:
                 testset, _, _ = load_testset(path)
+                if path.stem == "c4_pilot_mcs22_u2r4_test":
+                    # The C4 treatment reuses the TDL-A coordinates of its frozen control.
+                    control, _, _ = load_testset(testsets / "mcs22_u2r4_test.toml")
+                    self.assertEqual(testset.frames_per_point, control.frames_per_point)
+                    self.assertEqual(_point_table(testset), [point for point in _point_table(control)
+                                                             if point[0] == "tdl-a"])
+                    continue
                 old.extend((seed, first, testset.frames_per_point) for _, _, seed, first in _point_table(testset))
         for path in sorted((CONFIGS / "channel_stats").glob("*.json")):
             meta = shards.read_json(path)

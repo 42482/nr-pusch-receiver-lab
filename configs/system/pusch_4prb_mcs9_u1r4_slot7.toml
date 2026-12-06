@@ -1,0 +1,9 @@
+[system]
+slot_number = 7
+layout_version = 2
+num_tx = 1
+num_rx_ant = 4
+n_rntis = [1]
+
+[dmrs]
+ports = [0]

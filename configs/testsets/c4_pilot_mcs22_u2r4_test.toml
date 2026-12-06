@@ -1,0 +1,18 @@
+name = "c4_pilot_mcs22_u2r4_test"
+system = "../system/pusch_4prb_mcs22_u2r4_slot7.toml"
+channels = ["tdl-a"]
+snr_db = [4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8, 8.5, 9,
+          9.5, 10, 10.5, 11, 11.5, 12, 12.5, 13, 13.5, 14, 14.5,
+          15, 15.5, 16, 16.5, 17, 17.5, 18, 18.5, 19, 19.5, 20]
+seed_base = 103000000
+channel_seed_stride = 10000
+frames_per_point = 2048
+batch_size = 16
+shard_frames = 1024
+store_channel = true
+
+[evaluation]
+stop = "fixed"
+min_frames = 256
+target_block_errors = 100
+digest = "shard"
