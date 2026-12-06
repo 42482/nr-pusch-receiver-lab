@@ -29,6 +29,7 @@ from .environment import validate
 from .experiment import (CYCLE_ANCHOR, CYCLE_FRAMES, CYCLE_PROTOCOL, CYCLE_TRAINING, TOPOLOGY_FIELDS,
                          cycle_config, experiment_fingerprint, implementation_record,
                          validate_source_change)
+from .pilot import pilot_override
 
 SMOKE_CYCLE_STEPS = 3
 SMOKE_CYCLE_ANCHOR = 2
@@ -226,7 +227,8 @@ def environment(tf):
             "torch_imported": "torch" in sys.modules}
 
 
-def predict_dataset(frontend, path, output, checkpoint_id, implementation, *, training=None, coverage=None):
+def predict_dataset(frontend, path, output, checkpoint_id, implementation, *, training=None, coverage=None,
+                    dataset_sha256_expected=None):
     plan = None
     if coverage is not None:
         plan = point_prefixes(read_manifest(path), coverage["points"], coverage["frames_per_point"])
@@ -239,6 +241,8 @@ def predict_dataset(frontend, path, output, checkpoint_id, implementation, *, tr
     manifest = {"status": "running", "layout_id": frontend.layout_id,
                 "dataset_sha256": sha256(path / "manifest.json"), "checkpoint": checkpoint_id, "shards": [],
                 **implementation}
+    if dataset_sha256_expected is not None and manifest["dataset_sha256"] != dataset_sha256_expected:
+        raise ValueError("NRX target dataset manifest SHA256 differs")
     if getattr(frontend, "layout_version", 1) == 2:
         manifest.update(frontend.layout)
     if training is not None:
@@ -262,8 +266,12 @@ def predict_dataset(frontend, path, output, checkpoint_id, implementation, *, tr
         save_npz(output / name, frame_ids=obs["frame_ids"][:size], layout_id=np.asarray(frontend.layout_id), llr=llr)
         manifest["shards"].append({"observations": shard["observations"], "predictions": name,
                                    "sha256": sha256(output / name), **({"frames": size} if plan is not None else {})})
+        if training is not None and "pilot_override" in training:
+            manifest["shards"][-1]["layout_id"] = frontend.layout_id
         manifest["heartbeat_epoch"] = time.time()
         write_json(output / "manifest.json", manifest)
+    if dataset_sha256_expected is not None and sha256(path / "manifest.json") != dataset_sha256_expected:
+        raise ValueError("NRX target dataset manifest SHA256 changed during prediction")
     manifest.update(status="completed", heartbeat_epoch=time.time())
     write_json(output / "manifest.json", manifest)
 
@@ -725,6 +733,31 @@ def tuple_state(value):
     return tuple(tuple_state(v) for v in value) if isinstance(value, list) else value
 
 
+def _override_checkpoint(args, experiment, selection):
+    saved = read_json(args.checkpoint_dir / "manifest.json")
+    identity = saved["identity"]
+    if identity["experiment"] != experiment_fingerprint(experiment):
+        raise ValueError("Inference experiment differs from training")
+    if identity.get("seed") != args.seed:
+        raise ValueError("Prediction seed differs from the training seed")
+    if cycle_config(experiment) is not None and identity.get("cycle") != cycle_binding(experiment, args.seed):
+        raise ValueError("Prediction NRX cycle archive binding differs")
+    if (saved.get("formal_training") is not True or saved.get("diagnostic") or saved.get("formal") is False
+            or identity.get("smoke") or identity.get("overfit") is not False
+            or saved.get("status") not in ("completed", "early_stopped")):
+        raise ValueError("NRX pilot override requires a formal completed training checkpoint")
+    path, training = select_checkpoint(args.checkpoint_dir, saved, selection)
+    step = training["training_step"]
+    if not 0 < step <= saved["step"] or selection == "best" and step != saved.get("best_step", step):
+        raise ValueError("NRX checkpoint selection differs from the committed training step")
+    checkpoint = training["checkpoint_identity"]
+    prefix, hashes = checkpoint["prefix"], checkpoint["file_sha256"]
+    parts = len(hashes) - 1
+    if set(hashes) != {f"{prefix}.index", *(f"{prefix}.data-{i:05d}-of-{parts:05d}" for i in range(parts))}:
+        raise ValueError("NRX pilot override requires a complete TensorFlow checkpoint shard set")
+    return path, saved, training
+
+
 def main(root):
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("probe", "train", "predict", "check-cycle"))
@@ -742,12 +775,21 @@ def main(root):
     parser.add_argument("--allow-source-change", action="store_true")
     parser.add_argument("--steps", type=int)
     parser.add_argument("--smoke", action="store_true", help="Use or accept the diagnostic cycle budget")
+    parser.add_argument("--diagnostic-prefix", action="store_true",
+                        help="Predict a fixed frame prefix using a formal checkpoint")
+    parser.add_argument("--pilot-override-source", type=Path, help="Frozen slot 0 test dataset for NRX prediction")
+    parser.add_argument("--dataset-sha256", help="Require this target dataset manifest SHA256 for prediction")
     parser.add_argument("--points", type=parse_points)
     parser.add_argument("--frames-per-point", type=int)
     parser.add_argument("--max-hours", type=float, default=8.)
     args = parser.parse_args()
     prefix = args.points is not None or args.frames_per_point is not None
-    if prefix and (args.action != "predict" or not args.smoke or args.frames_per_point != 4):
+    if args.action != "predict" and (args.diagnostic_prefix or args.pilot_override_source or args.dataset_sha256):
+        parser.error("Diagnostic prefixes, pilot overrides and dataset digests require predict")
+    if args.diagnostic_prefix and (args.smoke or not args.frames_per_point or args.frames_per_point < 1):
+        parser.error("--diagnostic-prefix requires a positive --frames-per-point and a formal checkpoint")
+    if prefix and not args.diagnostic_prefix and (
+            args.action != "predict" or not args.smoke or args.frames_per_point != 4):
         parser.error("Point selection requires diagnostic prediction with --frames-per-point 4")
     if args.action == "check-cycle":
         if args.checkpoint_dir is None:
@@ -766,8 +808,8 @@ def main(root):
     if args.action == "predict" and args.checkpoint_dir is None and selection not in selections:
         args.checkpoint_dir, selection = Path(selection), "best"
     try:
-        args.output = output_path(args.output, *(path for path in (args.dataset, args.validation, args.checkpoint_dir)
-                                                if path is not None))
+        args.output = output_path(args.output, *(path for path in (args.dataset, args.validation, args.checkpoint_dir,
+                                                                  args.pilot_override_source) if path is not None))
         if args.action in ("probe", "predict"):
             require_empty_output(args.output)
     except (OSError, ValueError) as exc:
@@ -777,6 +819,12 @@ def main(root):
     if args.action == "predict" and (args.checkpoint_dir is None or selection not in selections):
         parser.error("predict requires --checkpoint-dir DIR and accepts --checkpoint last|best|anchor40k")
     experiment = read_json(args.experiment)
+    if args.pilot_override_source is not None:
+        if args.smoke:
+            parser.error("NRX pilot override uses formal weights with optional --diagnostic-prefix")
+        path, saved, training = _override_checkpoint(args, experiment, selection)
+    if args.dataset_sha256 is not None and sha256(args.dataset / "manifest.json") != args.dataset_sha256:
+        raise ValueError("NRX target dataset manifest SHA256 differs")
     metadata = read_manifest(args.dataset)
     coverage = None
     if prefix:
@@ -786,9 +834,29 @@ def main(root):
     if not source.is_absolute():
         experiment["sources"]["upstream"] = str(args.experiment.resolve().parent / source)
     implementation = implementation_record(root, experiment)
+    frontend_experiment = experiment
+    override = None
+    if args.pilot_override_source is not None:
+        if not prefix and (metadata.get("diagnostic") or metadata.get("formal") is False):
+            raise ValueError("NRX pilot override requires explicit coverage for a diagnostic dataset")
+        frontend_experiment, grid, override = pilot_override(
+            args.pilot_override_source, args.dataset, args.checkpoint_dir, experiment, sha256(args.experiment),
+            metadata, saved, training)
+    else:
+        layout_path = verify_file(args.dataset, metadata["layout_file"], metadata["layout_sha256"])
+        grid = load_npz(layout_path)
     tf = configure(root, args.seed, args.device)
-    layout_path = verify_file(args.dataset, metadata["layout_file"], metadata["layout_sha256"])
-    frontend = Frontend(experiment, metadata, load_npz(layout_path), tf)
+    if override is None:
+        frontend = Frontend(frontend_experiment, metadata, grid, tf)
+    else:
+        # The upstream source can be inside a frozen artifact.
+        dont_write_bytecode = sys.dont_write_bytecode
+        try:
+            sys.dont_write_bytecode = True
+            frontend = Frontend(frontend_experiment, metadata, grid, tf)
+        finally:
+            sys.dont_write_bytecode = dont_write_bytecode
+        frontend.layout["pusch"] = pusch_identity(metadata["layout"])
     if args.action in ("probe", "train"):
         reader = Reader(args.dataset)
         if args.action == "train":
@@ -808,10 +876,13 @@ def main(root):
                        "pilot_and_grid_alignment": True, "mapper_order_verified": True,
                        "native_inference_max_abs_difference": float(np.max(np.abs(logits-direct))),
                        "parameters": frontend.training.count_params(), **implementation})
-    else:
+    elif override is None:
         saved = read_json(args.checkpoint_dir / "manifest.json")
         if bool(saved["identity"].get("smoke")) != args.smoke:
             raise ValueError("NRX prediction mode differs from the checkpoint")
+        if args.diagnostic_prefix and (saved.get("formal_training") is not True
+                                       or saved.get("diagnostic") or saved.get("formal") is False):
+            raise ValueError("NRX diagnostic prefix requires a formal training checkpoint")
         if saved["identity"]["experiment"] != experiment_fingerprint(experiment):
             raise ValueError("Inference experiment differs from training")
         cycle = cycle_config(experiment) is not None
@@ -825,6 +896,13 @@ def main(root):
                                            multi_user=experiment.get("layout_version") == 2)
         if training is not None and training["training_seed"] != args.seed:
             raise ValueError("Prediction seed differs from the training seed")
+    if args.action == "predict":
+        dataset_sha256_expected = args.dataset_sha256
+        if override is not None:
+            training = training | {"pilot_override": override}
+            dataset_sha256_expected = dataset_sha256_expected or override["target_dataset_sha256"]
+        if args.diagnostic_prefix:
+            training = (training or {}) | {"diagnostic": True, "formal": False}
         # Inference deliberately never opens label files.
         observations = None if coverage is None else point_prefixes(metadata, points, args.frames_per_point)
         first = next(dataset(args.dataset, observations=observations))[1]
@@ -833,7 +911,7 @@ def main(root):
         checkpoint.restore(str(path)).assert_existing_objects_matched().expect_partial()
         with empty_output(args.output):
             predict_dataset(frontend, args.dataset, args.output, str(path), implementation, training=training,
-                            coverage=coverage)
+                            coverage=coverage, dataset_sha256_expected=dataset_sha256_expected)
     return 0
 
 

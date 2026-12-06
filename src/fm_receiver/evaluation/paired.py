@@ -34,7 +34,7 @@ def _prediction_entries(path, dataset_sha256, manifest, *, recorded=None, points
         recorded = shards.read_json(path / "manifest.json")
     if manifest.get("layout_version") == 2:
         if any(recorded.get(key) != manifest[key] for key in shards.MU_LAYOUT_FIELDS) or (
-                ("codec" in manifest["layout"] or "nrx_cycle" in recorded)
+                ("codec" in manifest["layout"] or "nrx_cycle" in recorded or "pilot_override" in recorded)
                 and recorded.get("pusch") != shards.pusch_identity(manifest["layout"])):
             raise ValueError("NRX prediction layout or ordered UE table differs")
     else:
@@ -55,6 +55,12 @@ def _prediction_entries(path, dataset_sha256, manifest, *, recorded=None, points
         raise ValueError("Prediction shard coverage differs")
     if len(entries) != len(recorded["shards"]):
         raise ValueError("Prediction shard coverage differs")
+    if "pilot_override" in recorded:
+        override = recorded["pilot_override"]
+        if (override.get("target_dataset_sha256") != dataset_sha256
+                or override.get("target_layout_id") != manifest["layout_id"]
+                or any(entry.get("layout_id") != manifest["layout_id"] for entry in entries.values())):
+            raise ValueError("NRX pilot override target dataset or layout differs")
     return entries
 
 
@@ -514,6 +520,8 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
                 if "nrx_cycle" in prediction_manifest:
                     record["nrx_training"] = {key: prediction_manifest[key] for key in (
                         "training_seed", "training_step", "checkpoint_selection", "checkpoint_identity", "nrx_cycle")}
+                if "pilot_override" in prediction_manifest:
+                    record["pilot_override"] = prediction_manifest["pilot_override"]
         if spec.kind == "md":
             record.update(variant=spec.variant, det=spec.det)
             record.setdefault("sha256", None)
@@ -539,7 +547,7 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
                 "receivers": {name: {key: record[key] for key in (
                     "kind", "sha256", "ce", "det", "stats_sha256", "perfect_csi", "variant",
                     "iterations", "iteration", "trajectory", "k", "l", "beta", "microbatch", "re_chunk",
-                    "candidate_chunk", "nrx_training", "pilot_source") if key in record}
+                    "candidate_chunk", "nrx_training", "pilot_source", "pilot_override") if key in record}
                               for name, record in records.items()},
                 "receiver_order": list(records), "evaluation": asdict(rule), "columns": columns,
                 "points": [list(point) for point in selected], "source_hashes": hashes, **layout}
@@ -597,7 +605,8 @@ def evaluate(directory, specs, output, root, *, device=None, points=None, resume
                 receiver = build_pilot_override_receiver(spec, sources[spec.name], record["sha256"],
                                                          config, components, device, hashes)
                 receivers[spec.name] = receiver
-                record["pilot_override"] = receiver.checkpoint_provenance["pilot_override"]
+                for name in spec.logical_names:
+                    records[name]["pilot_override"] = receiver.checkpoint_provenance["pilot_override"]
             elif spec.kind != "nrx":
                 receivers[spec.name] = build_receiver(spec.kind, components, checkpoint=sources.get(spec.name),
                                                       checkpoint_sha256=record.get("sha256"), device=device, hashes=hashes,
