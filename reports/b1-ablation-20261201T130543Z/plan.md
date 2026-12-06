@@ -82,7 +82,7 @@ v1、v2 经 codex 审查（plan_review.md、plan_review2.md，均为「方案可
 
 ## 执行与验收
 - 正式启动前，把六臂配置、两份 testset、流水线和分析脚本都提交到本地分支 `rx-algos`，并记录提交号、方案哈希和工具哈希（FREEZE）。运行期间不改动 src、scripts、configs。
-- 冒烟：先本机，再双节点，从 state.json 核实两个节点都实际执行了任务。核对固定批次的观测摘要和实际 microbatch。
+- 冒烟：先在控制节点单独运行，再双节点，从 state.json 核实两个节点都实际执行了任务。核对固定批次的观测摘要和实际 microbatch。
 - 分析工具的验收用合成数据与冒烟夹具，覆盖：边界与截尾、零误块、缺帧、重复帧、哈希不匹配，以及 (channel, snr) 的 RNG 遍历顺序。
 - 算力：4 万步时 2 层约 1.5 GPU·h，4 层约 2.5 GPU·h；共约 24 GPU·h，6 张卡约 5 小时。
 
