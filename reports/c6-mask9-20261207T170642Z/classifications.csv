@@ -1,0 +1,14 @@
+effect,a,b,classification,reason,high_speed_retained,tdl_c_retained
+slot change,g0@7,g0@0,observationally equivalent,,,
+slot 0 masking cost,g0,b1,degradation,,,
+slot change,g1@7,g1@0,observationally equivalent,,,
+slot 0 masking cost,g1,b1mob,degradation,,,
+slot change,g2@1@7,g2@1@0,observationally equivalent,,,
+slot 0 masking cost,g2@1,b1t@1,degradation,,,
+slot change,g2@2@7,g2@2@0,observationally equivalent,,,
+slot 0 masking cost,g2@2,b1t@2,degradation,,,
+slot change,g2@3@7,g2@3@0,observationally equivalent,,,
+slot 0 masking cost,g2@3,b1t@3,degradation,,,
+adoption,g0,b1,slot invariant with cost,,False,False
+adoption,g1,b1mob,slot invariant with cost,,True,False
+adoption,g2@3,b1t@3,"slot invariant, cost undetermined",,True,False
