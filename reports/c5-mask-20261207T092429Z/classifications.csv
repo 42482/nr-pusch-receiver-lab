@@ -1,0 +1,7 @@
+effect,a,b,classification,reason
+slot change,f0@7,f0@0,observationally equivalent,
+slot change,f1@7,f1@0,observationally equivalent,
+slot 0 masking cost,f0,d1,observationally equivalent,
+slot 0 masking cost,f1,e1,seed disagreement,
+slot 0 masking cost,f0,f1,seed disagreement,
+slot 0 masking cost,f1,d1,observationally equivalent,
