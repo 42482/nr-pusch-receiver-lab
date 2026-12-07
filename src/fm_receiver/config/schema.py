@@ -251,6 +251,7 @@ class OuterModelConfig:
     chest_readout: bool = False
     feedback_rounds: int = 0
     input_features: str = "ls"
+    zero_pilot_y: bool = False
 
     def to_dict(self):
         result = asdict(self)
@@ -258,6 +259,8 @@ class OuterModelConfig:
             del result["feedback_rounds"]
         if self.input_features == "ls":
             del result["input_features"]
+        if not self.zero_pilot_y:
+            del result["zero_pilot_y"]
         return result
 
     def validate(self, *, layout_version=None):
@@ -274,6 +277,11 @@ class OuterModelConfig:
             raise ValueError(f"Unknown outer input_features: {self.input_features!r}")
         if self.input_features != "ls" and (layout_version not in (None, 2) or self.feedback_rounds):
             raise ValueError("Non-default input_features require layout_version=2 and no feedback_rounds")
+        if type(self.zero_pilot_y) is not bool:
+            raise ValueError("zero_pilot_y must be a bool")
+        if self.zero_pilot_y and (layout_version not in (None, 2) or self.feedback_rounds
+                                  or self.input_features not in ("ls", "cdm-ls", "raw-ls")):
+            raise ValueError("zero_pilot_y requires layout_version=2, no feedback_rounds and LS input features")
         return self
 
 

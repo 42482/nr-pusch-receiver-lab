@@ -111,9 +111,10 @@ def evaluation_points(metadata, *, tdl_a, group=None, slot=0):
     return shards.select_points(points, smoke_points(group, slot) if group else None)
 
 
-def read_new_training(directory, arm, seed, *, smoke):
+def read_new_training(directory, arm, seed, *, smoke, experiment=None):
     check = shards.read_json(directory / "manifest.json")
-    experiment, _ = load_experiment(experiment_path(arm))
+    if experiment is None:
+        experiment, _ = load_experiment(experiment_path(arm))
     steps = 1 if smoke else experiment.training.stages["outer"].steps
     digest = check["last_checkpoint_sha256"]
     if (check["kind"] != "experiment_training_check" or check["status"] != "completed"

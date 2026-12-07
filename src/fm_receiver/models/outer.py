@@ -125,6 +125,13 @@ class OuterTransformer(nn.Module):
         grid.scatter_(-1, indices.expand(batch, antennas, -1, -1), h[:, 0, :, :, 0])
         return grid.unflatten(-1, (symbols, carriers))
 
+    def _v2_y_and_scale2(self, y):
+        """Prepare the IQ input and its mean power over the full grid."""
+        if self.config.zero_pilot_y:
+            y = y.masked_fill(self.pilot_mask.any(0), 0)
+        scale2 = y.abs().square().mean((1, 2, 3), keepdim=True).clamp_min(torch.finfo(y.real.dtype).tiny)
+        return y, scale2
+
     def v2_features(self, observation, h_hat=None, feedback=None):
         """Assemble IQ by antenna, optional side information, UE masks, noise, then feedback.
 
@@ -143,7 +150,7 @@ class OuterTransformer(nn.Module):
             denominator = torch.where(power > 0, power, 1.)
             h = (y[:, :, None] * p.conj() / denominator).masked_fill(~self.pilot_mask, 0).flatten(1, 2)
         batch, _, symbols, carriers = y.shape
-        scale2 = y.abs().square().mean((1, 2, 3), keepdim=True).clamp_min(torch.finfo(y.real.dtype).tiny)
+        y, scale2 = self._v2_y_and_scale2(y)
         scale = scale2.sqrt()
         if mode in ("ls", "cdm-ls", "raw-ls"):
             y, h = y / scale, h / scale

@@ -31,27 +31,27 @@ Q2_METRICS = (("tdl-a", "x10", None), ("tdl-c300", "x10", None),
               ("tdl-c300", "window_bler", (17.5, 20.)), ("double-tdl", "window_bler", (17.5, 20.)))
 
 
-def read_eval(directory, data, columns, *, invariant=(), smoke=False, points=None):
+def read_eval(directory, data, columns, *, invariant=(), smoke=False, points=None, prefix_frames=c4.SMOKE_FRAMES):
     metadata, digest = data
     coverage = common.point_starts(metadata)
     points = tuple(coverage) if points is None else points
     run = compare.load_mu_evaluation(directory, invariant_receivers=invariant)
     common.validate_run(run, metadata, digest, {p: coverage[p] for p in points}, columns,
-                        frames=c4.SMOKE_FRAMES if smoke else metadata["testset"]["frames_per_point"],
+                        frames=prefix_frames if smoke else metadata["testset"]["frames_per_point"],
                         smoke=smoke, prefix=smoke, legacy_pusch=metadata["system_config"]["system"]["mcs_index"] == 9)
     if any(run.manifest["identity"].get(k) != value for k, value in run.layout.items()):
         raise ValueError(f"Evaluation layout identity differs: {directory}")
     return run
 
 
-def input_prefixes(directory, metadata, points):
+def input_prefixes(directory, metadata, points, *, frames=c4.SMOKE_FRAMES):
     """Calculate the evaluator's input and observation digests for the same frame prefix."""
     grouped = defaultdict(list)
     for entry in metadata["shards"]:
         grouped[entry["channel"], entry["snr_db"]].append(entry)
     results = {}
     for point in points:
-        remaining = c4.SMOKE_FRAMES
+        remaining = frames
         parts = []
         for entry in grouped[point]:
             obs, truth = shards.read_shard(directory, metadata, entry, with_labels=True)
@@ -68,7 +68,7 @@ def input_prefixes(directory, metadata, points):
             for _, y, _, tb in parts:
                 _digest_update(inp, y, tb)
         arrays = [np.concatenate(values) for values in zip(*parts, strict=True)]
-        for start in range(0, c4.SMOKE_FRAMES, BATCH_SIZE):
+        for start in range(0, frames, BATCH_SIZE):
             ids, y, no, tb = (array[start:start + BATCH_SIZE] for array in arrays)
             if metadata["testset"]["evaluation"]["digest"] == "batch":
                 _digest_update(inp, y, tb)
