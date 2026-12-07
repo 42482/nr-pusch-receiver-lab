@@ -279,9 +279,9 @@ class OuterModelConfig:
             raise ValueError("Non-default input_features require layout_version=2 and no feedback_rounds")
         if type(self.zero_pilot_y) is not bool:
             raise ValueError("zero_pilot_y must be a bool")
-        if self.zero_pilot_y and (layout_version not in (None, 2) or self.feedback_rounds
+        if self.zero_pilot_y and (layout_version not in (None, 2)
                                   or self.input_features not in ("ls", "cdm-ls", "raw-ls")):
-            raise ValueError("zero_pilot_y requires layout_version=2, no feedback_rounds and LS input features")
+            raise ValueError("zero_pilot_y requires layout_version=2 and LS input features")
         return self
 
 

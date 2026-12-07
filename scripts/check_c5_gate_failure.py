@@ -20,14 +20,14 @@ from scripts import c5_common as c5  # noqa: E402
 from scripts.verify_c4_inputs import FrozenInputs  # noqa: E402
 
 
-def check_failed_gate(main_run, arm, seed, job, store):
-    directory = main_run / "jobs" / c5.training_name(arm, seed, "gate")
+def check_failed_gate(main_run, arm, seed, job, store, *, study=c5):
+    directory = main_run / "jobs" / study.training_name(arm, seed, "gate")
     dispatch = job["dispatch"]
     if not isinstance(dispatch, str) or not dispatch or not dispatch.isalnum():
         raise ValueError("Invalid gate dispatch")
     status = store.read(directory, f"job-{dispatch}.status.json")
     manifest = store.read(directory / "output")
-    experiment, _ = load_experiment(c5.experiment_path(arm))
+    experiment, _ = load_experiment(study.experiment_path(arm))
     runtime = replace(experiment.link.runtime, device=manifest["device"])
     experiment = replace(experiment, link=replace(experiment.link, runtime=runtime))
     options = TrainOptions.from_experiment(experiment, "outer", seed, overfit=True)
@@ -43,32 +43,37 @@ def check_failed_gate(main_run, arm, seed, job, store):
 
 
 def qualify(main_run):
+    return qualify_gate_failures(main_run, c5, kind="c5_gate_fallback_qualification")
+
+
+def qualify_gate_failures(main_run, study, *, kind):
     main_run = main_run.resolve(strict=True)
     store = FrozenInputs()
+    label = kind.split("_", 1)[0].upper()
     state = store.read(main_run, "state.json")
-    pipeline = load_pipeline(ROOT / "configs/pipelines" / f"{c5.MAIN_PIPELINE}.toml")
+    pipeline = load_pipeline(ROOT / "configs/pipelines" / f"{study.MAIN_PIPELINE}.toml")
     if (state["status"] != "failed" or state["smoke"] is not False or state["formal"] is not True
             or state["pipeline"]["name"] != pipeline.name or state["pipeline"]["sha256"] != pipeline.sha256
             or set(state["jobs"]) != set(pipeline.jobs)):
-        raise ValueError("Gate fallback requires the terminal formal C5 main run")
+        raise ValueError(f"Gate fallback requires the terminal formal {label} main run")
     jobs = state["jobs"]
-    failed = [key for key in c5.TRAININGS if jobs[c5.training_name(*key, "gate")]["status"] == "overfit_failed"]
+    failed = [key for key in study.TRAININGS if jobs[study.training_name(*key, "gate")]["status"] == "overfit_failed"]
     if not failed:
-        raise ValueError("No formal overfit gate failures qualify for C5 fallback")
-    failed_jobs = {c5.training_name(*key, "gate") for key in failed}
-    blocked = {c5.ANALYSIS_JOB, c5.REPORT_JOB}
+        raise ValueError(f"No formal overfit gate failures qualify for {label} fallback")
+    failed_jobs = {study.training_name(*key, "gate") for key in failed}
+    blocked = {study.ANALYSIS_JOB, study.REPORT_JOB}
     for arm, seed in failed:
-        blocked.update(c5.training_names(arm, seed) - failed_jobs)
+        blocked.update(study.training_names(arm, seed) - failed_jobs)
     expected = dict.fromkeys(jobs, "completed") | dict.fromkeys(blocked, "blocked_dependency")
     expected.update(dict.fromkeys(failed_jobs, "overfit_failed"))
     for name, status in expected.items():
         if jobs[name]["status"] != status:
             raise ValueError(f"Unexpected main job status for {name}: expected {status}")
     for arm, seed in failed:
-        check_failed_gate(main_run, arm, seed, jobs[c5.training_name(arm, seed, "gate")], store)
+        check_failed_gate(main_run, arm, seed, jobs[study.training_name(arm, seed, "gate")], store, study=study)
 
-    inputs = c5.analysis_inputs(main_run, failed)
-    reports = c5.report_inputs(main_run, failed)
+    inputs = study.analysis_inputs(main_run, failed)
+    reports = study.report_inputs(main_run, failed)
     for directory in inputs.values():
         store.bind(directory / "manifest.json")
     for directory in reports:
@@ -76,7 +81,7 @@ def qualify(main_run):
         store.bind(directory / "metrics.json")
     if any(shards.sha256(Path(path)) != value for path, value in store.digests.items()):
         raise ValueError("The main run changed during C5 fallback qualification")
-    return {"status": "completed", "kind": "c5_gate_fallback_qualification", "failed_gates": [list(p) for p in failed],
+    return {"status": "completed", "kind": kind, "failed_gates": [list(p) for p in failed],
             "blocked_jobs": sorted(blocked), "artifacts": store.digests}
 
 

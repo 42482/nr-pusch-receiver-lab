@@ -2,9 +2,9 @@ import torch
 from ..data.schema import ObservationBatch, ReceiverResult
 
 
-def require_finite(name, tensor):
+def require_finite(name, tensor, *, error=FloatingPointError):
     if not bool(torch.isfinite(tensor).all()):
-        raise FloatingPointError(f"Non-finite values in {name}")
+        raise error(f"Non-finite values in {name}")
 
 
 def validate_output(bits, crc, llr, batch, users, tb_size, coded_bits):

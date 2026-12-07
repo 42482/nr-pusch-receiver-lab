@@ -94,16 +94,16 @@ def same_inputs(left, right):
         raise ValueError("Frozen evaluations disagree on frame IDs or input digests")
 
 
-def verify_b1(run, column, weight, *, slot, source_layout, kind="b1", round_index=None):
+def verify_b1(run, column, weight, *, slot, source_layout, kind="b1", round_index=None, trajectory="b1t"):
     expected = {"kind": kind, "sha256": weight["sha256"]}
     if round_index is not None:
-        expected |= {"iterations": 3, "iteration": round_index, "trajectory": "b1t", "perfect_csi": False}
+        expected |= {"iterations": 3, "iteration": round_index, "trajectory": trajectory, "perfect_csi": False}
     record = check_receiver(run.manifest, column, expected)
     if slot == 7:
         binding = {"source_layout_id": source_layout, "target_layout_id": run.layout["layout_id"],
                    "overrides": {"slot_number": {"source": 0, "target": 7}},
                    "source_checkpoint_sha256": weight["sha256"]}
-        arm = "b1t" if round_index is not None else column
+        arm = trajectory if round_index is not None else column
         if (record.get("pilot_override") != binding
                 or run.manifest["identity"]["checkpoint_provenance"][arm].get("pilot_override") != binding):
             raise ValueError(f"Slot 7 B1 override identity differs for {column}")

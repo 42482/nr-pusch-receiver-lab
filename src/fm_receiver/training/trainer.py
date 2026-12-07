@@ -44,7 +44,7 @@ VALIDATION_SPEED_FILE = "validation_speed_mps.npz"
 
 
 class TrainingInstability(FloatingPointError):
-    """A nonfinite training loss or gradient."""
+    """A nonfinite training or validation result eligible for instability recording."""
 
 
 def build_training(experiment: Experiment, device, options):
@@ -139,6 +139,8 @@ def _validate_turbo(data, networks, options):
     labels = ue_labels([asdict(ue) for ue in adapter.ue_table])[1:]
     total = options.overfit_config.frames if options.overfit else options.validation_frames
     rounds = networks.feedback_rounds
+    masked = networks.outer.config.zero_pilot_y
+    output_checks = {"nonfinite_error": TrainingInstability} if masked else {}
     counts = [ErrorCounts() for _ in range(rounds)]
     names = ("mapper_bce", "mapper_bit_errors", "input_saturation_rate", "app_saturation_rate",
              "feedback_nonfinite_frames", "feedback_mean_power", "wrong_to_right", "right_to_wrong")
@@ -148,7 +150,7 @@ def _validate_turbo(data, networks, options):
         batch = data.batch(0, offset, size, validation=True)
         target = batch.labels.mapper_bits
         previous = None
-        for index, (llr, result) in enumerate(networks.turbo_rounds(batch.observation, decode=True)):
+        for index, (llr, result) in enumerate(networks.turbo_rounds(batch.observation, decode=True, **output_checks)):
             counts[index].update(batch.labels.tb_bits, result)
             wrong = (result.tb_hat != batch.labels.tb_bits).any(dim=-1)
             diagnostics = result.diagnostics
@@ -184,7 +186,10 @@ def _validate_turbo(data, networks, options):
                         "mapper_bit_errors": sum(ue["mapper_bit_errors"] for ue in per_ue),
                         "mapper_total_bits": ue_bits * adapter.num_tx})
     last = {key: value for key, value in records[-1].items() if key != "round"}
-    return last | {"rounds": records, "loss": sum(row["mapper_bce"] for row in records) / rounds}
+    loss = sum(row["mapper_bce"] for row in records) / rounds
+    if masked and (not math.isfinite(loss) or any(not math.isfinite(row["mapper_bce"]) for row in records)):
+        raise TrainingInstability("Nonfinite B1-turbo validation Mapper BCE")
+    return last | {"rounds": records, "loss": loss}
 
 
 @torch.no_grad()

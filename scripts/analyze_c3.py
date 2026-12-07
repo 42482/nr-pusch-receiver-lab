@@ -309,7 +309,7 @@ def stability(rows, instability):
     return instability, None
 
 
-def _training_tables(paths, training):
+def _training_tables(paths, training, *, history_metrics=()):
     summaries, history = [], []
     for (arm, seed), record in training.items():
         name = record["history_path"]
@@ -327,7 +327,8 @@ def _training_tables(paths, training):
             raise ValueError(f"Validation history does not match the schedule for {arm}, seed {seed}")
         for row in rows:
             history.append({"arm": arm, "seed": seed, "step": row["step"], "mapper_bce": row["mapper_bce"],
-                            "elapsed_seconds": row["elapsed_seconds"]})
+                            "elapsed_seconds": row["elapsed_seconds"],
+                            **{name: row[name] for name in history_metrics}})
         by_step = {row["step"]: row["mapper_bce"] for row in rows}
         finite = [(row["mapper_bce"], row["step"]) for row in rows if math.isfinite(row["mapper_bce"])]
         best, best_step = min(finite) if finite else (None, None)

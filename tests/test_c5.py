@@ -107,7 +107,7 @@ def test_mask_preserves_observation_and_ls_before_scaling(mode):
 
 
 @pytest.mark.parametrize("overrides", [{"input_features": "y-only"}, {"input_features": "pilot-symbols"},
-                                       {"feedback_rounds": 3}, {"zero_pilot_y": 1}])
+                                       {"zero_pilot_y": 1}])
 def test_mask_config_rejects_invalid_combinations(tmp_path, overrides):
     path = tmp_path / "configs" / "experiment.toml"
     path.parent.mkdir()

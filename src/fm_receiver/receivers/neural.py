@@ -65,7 +65,7 @@ class NeuralReceiverNetwork(nn.Module):
         mean, variance = mapper_llr_to_symbols(mapper_app.detach(), self.components.adapter)
         return torch.stack((mean.real, mean.imag, variance), dim=2)
 
-    def turbo_rounds(self, observation, *, decode=False, neutral_feedback=False):
+    def turbo_rounds(self, observation, *, decode=False, neutral_feedback=False, nonfinite_error=FloatingPointError):
         """Yield a round at a time so training can free its activations before the next forward."""
         if not self.feedback_rounds:
             raise ValueError("turbo_rounds requires a feedback-enabled network")
@@ -79,9 +79,9 @@ class NeuralReceiverNetwork(nn.Module):
             llr = self.outer(observation, h, feedback=feedback)
             result = None
             if decode:
-                require_finite("neural LLR", llr)
+                require_finite("neural LLR", llr, error=nonfinite_error)
                 bits, crc, app = self.feedback_bp.decode_round(llr)
-                require_finite("neural APP", app)
+                require_finite("neural APP", app, error=nonfinite_error)
                 validate_output(bits, crc, llr, len(observation.y), adapter.num_tx,
                                 adapter.encoder.k, adapter.encoder.n)
                 diagnostics = {

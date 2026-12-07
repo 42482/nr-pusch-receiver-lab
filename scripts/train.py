@@ -64,8 +64,9 @@ def main():
             parser.error("--gate-smoke requires --overfit and a diagnostic --steps limit")
         training = replace(experiment.training, overfit=replace(experiment.training.overfit, frames=4))
         experiment = replace(experiment, training=training)
-    if args.record_instability and (args.overfit or experiment.receiver.kind != "b1" or args.stage != "outer"):
-        parser.error("--record-instability requires B1 outer training")
+    if args.record_instability and (args.overfit or experiment.receiver.kind not in ("b1", "b1-turbo")
+                                    or args.stage != "outer"):
+        parser.error("--record-instability requires non-overfit B1 or B1-turbo outer training")
     names = ("steps", "learning_rate", "batch_size", "microbatch", "eval_interval",
              "validation_frames", "patience", "max_hours")
     overrides = {name: getattr(args, name) for name in names if getattr(args, name) is not None}

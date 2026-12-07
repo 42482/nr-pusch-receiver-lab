@@ -7,14 +7,14 @@ import json
 
 import numpy as np
 
-POINT_SIZE = 4
-
 from fm_receiver.builders import build_pusch
 from fm_receiver.config import load_experiment, load_testset
 from fm_receiver.data import shards
 from fm_receiver.data.datasets import _system_metadata
 from fm_receiver.evaluation import compare
 from fm_receiver.evaluation.metrics import ue_labels
+
+POINT_SIZE = 4
 
 
 def fixture_dataset(directory, config_path, selected):
@@ -179,7 +179,9 @@ def check_c2(root):
         rows = list(csv.DictReader(stream))
     assert any(row["channel"] == "tdl-a-fast" and row["a"] == "b1t@3" and row["b"] == "t2-2d@4" for row in rows)
     assert any(row["channel"] == "tdl-c300" and row["metric"] == "x10" and row["b"] == "b1" for row in rows)
-    call = lambda: c2.load_runs(dataset, "u2r4", evaluations, checks, smoke=True)
+    def call():
+        return c2.load_runs(dataset, "u2r4", evaluations, checks, smoke=True)
+
     path = evaluations[42] / "manifest.json"
     correct = shards.read_json(path)
     changed = deepcopy(correct)

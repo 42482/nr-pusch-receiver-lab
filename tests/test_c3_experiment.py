@@ -5,7 +5,6 @@ from pathlib import Path
 import sys
 
 import pytest
-import torch
 
 from fm_receiver.config import load_experiment, load_testset
 from fm_receiver.data.datasets import make_testset

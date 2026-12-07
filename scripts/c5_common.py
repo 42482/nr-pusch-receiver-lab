@@ -127,6 +127,10 @@ def dataset_digest(binding, slot, root=ROOT):
 
 def read_training(directory, arm, seed, *, smoke):
     experiment, _ = load_experiment(experiment_path(arm))
+    return read_staged_training(directory, arm, seed, smoke=smoke, experiment=experiment)
+
+
+def read_staged_training(directory, arm, seed, *, smoke, experiment):
     path = directory / "manifest.json"
     digest = shards.sha256(path)
     record, weight = c4.read_new_training(directory, arm, seed, smoke=smoke, experiment=experiment)
@@ -140,7 +144,8 @@ def read_training(directory, arm, seed, *, smoke):
             or training_manifest["status"] != ("failed" if weight is None else "completed")
             or training_manifest.get("instability") != record["instability"]
             or record["signature"]["model_config"]["outer"] != json.loads(json.dumps(experiment.model.outer.to_dict()))):
-        raise ValueError(f"C5 staged training record differs for {arm}, seed {seed}")
+        study = experiment.label.split("_", 1)[0].upper()
+        raise ValueError(f"{study} staged training record differs for {arm}, seed {seed}")
     if weight is None and record["history_path"] is not None:
         history = record["history_path"]
         shards.verify_file(directory, history, record["files"][history])
