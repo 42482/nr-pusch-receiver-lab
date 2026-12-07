@@ -95,7 +95,7 @@ def load_curves(inputs, failed, *, smoke):
                 c4_analysis.verify_invariant(frozen[f"slot{slot}"], run, reference=reference, arm=reference,
                                              prefix_digests=prefixes.get(slot))
                 if weight is not None:
-                    c4_analysis.selected_arm(selected[slot], run, arm, key, points[slot])
+                    c4_analysis.selected_arm(selected[slot], run, arm, (seed, arm), points[slot])
     training_rows, _ = _training_tables(train_paths, trainings)
     for row in training_rows:
         key = row["arm"], row["seed"]
@@ -173,6 +173,11 @@ def summarize(curves, training_rows, *, smoke=False, replicates=REPLICATES):
                     else:
                         row.update(value=None, kind="unavailable", lo=None, hi=None, ci_lo=None, ci_hi=None)
                     tables[metric].append(row)
+
+        for row in training_rows:
+            if row["seed"] == seed and row.get("checkpoint_sha256") is not None and any(
+                    row["arm"] not in estimates[slot, definition][0] for slot, definition in ((0, A_X10), (7, A_X10))):
+                raise ValueError(f"Checked C5 arm {row['arm']} seed {seed} is missing from the paired curves")
 
         def difference(effect, definition, terms, *, a, b):
             stats = [(sign, estimates[slot, definition][0].get(arm)) for sign, slot, arm in terms]

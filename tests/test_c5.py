@@ -431,6 +431,18 @@ def test_summary_has_censored_slot_interaction_and_smoke_has_no_recommendation()
     assert "No arm qualifies for recommendation." in analysis.report_lines(tables, outcome, smoke=False)
 
 
+def test_summary_rejects_checked_arm_missing_from_curves():
+    training = [{"arm": arm, "seed": seed, "status": "completed", "checkpoint_sha256": "0" * 64}
+                for arm, seed in c5.TRAININGS]
+    curves = synthetic_curves()
+    assert analysis.summarize(curves, training, replicates=6)[1]["arm"] == "f0"
+    # Candidate columns keyed (arm, seed) instead of (seed, arm) must not silently become unavailable.
+    swapped = {slot: Curves(curve.ids, [(key[1], key[0]) if key[1] in c5.ARMS else key for key in curve.keys],
+                            curve.errors) for slot, curve in curves.items()}
+    with pytest.raises(ValueError, match="missing from the paired curves"):
+        analysis.summarize(swapped, training, replicates=6)
+
+
 @pytest.mark.parametrize(("gap", "expected"), [(0.00499, "f0"), (0.005, "f1"), (0.00501, "f1")])
 def test_recommendation_tie_boundary_and_finite_budget(gap, expected):
     statuses = [{"arm": arm, "seed": seed, "status": "completed"} for arm, seed in c5.TRAININGS]
