@@ -11,48 +11,50 @@ from scripts import c6_common as c6  # noqa: E402
 from scripts.generate_c4_pipelines import PIPELINES, job, job_ref, ref, render, training_jobs  # noqa: E402
 
 
-def reporting_jobs(main_run, *, deps, fallback=False):
-    qualification = (["--qualification", f"{job_ref(c6.QUALIFICATION_JOB)}/manifest.json"] if fallback else [])
-    yield job(c6.ANALYSIS_JOB, ["scripts/analyze_c6.py", "--main-run", main_run, "--output", "{output}",
+def reporting_jobs(main_run, *, deps, fallback=False, study=c6):
+    label = study.MAIN_PIPELINE.split("_", 1)[0]
+    qualification = (["--qualification", f"{job_ref(study.QUALIFICATION_JOB)}/manifest.json"] if fallback else [])
+    yield job(study.ANALYSIS_JOB, [f"scripts/analyze_{label}.py", "--main-run", main_run, "--output", "{output}",
                                *qualification], deps=deps, gpu=False, smoke=[] if fallback else ["--smoke"])
-    yield job(c6.REPORT_JOB, ["scripts/report_c6.py", "--main-run", main_run, "--output", "{output}",
-                            "--analysis", job_ref(c6.ANALYSIS_JOB), *qualification],
-              deps=[c6.ANALYSIS_JOB, *deps] if fallback else [c6.ANALYSIS_JOB], gpu=False)
+    yield job(study.REPORT_JOB, [f"scripts/report_{label}.py", "--main-run", main_run, "--output", "{output}",
+                               "--analysis", job_ref(study.ANALYSIS_JOB), *qualification],
+              deps=[study.ANALYSIS_JOB, *deps] if fallback else [study.ANALYSIS_JOB], gpu=False)
 
 
-def main_graph():
-    for entry in training_jobs(arms=("g2", "g0", "g1"), experiment_path=c6.experiment_path):
-        local = entry["name"].startswith("g2_")
+def main_graph(*, study=c6, arms=("g2", "g0", "g1"), local_arms=("g2",)):
+    label = study.MAIN_PIPELINE.split("_", 1)[0]
+    for entry in training_jobs(arms=arms, experiment_path=study.experiment_path):
+        local = entry["name"].startswith(tuple(f"{arm}_" for arm in local_arms))
         yield entry | {"local_only": local, "prefer": "local" if local else "remote"}
-    bindings = [c6.binding_name(seed) for seed in c6.SEEDS]
-    for seed, name in zip(c6.SEEDS, bindings, strict=True):
-        yield job(name, ["scripts/verify_c6_inputs.py", "--seed", str(seed), "--output", "{output}"], gpu=False)
-    features = ["scripts/check_c6_features.py", "--output", "{output}"]
+    bindings = [study.binding_name(seed) for seed in study.SEEDS]
+    for seed, name in zip(study.SEEDS, bindings, strict=True):
+        yield job(name, [f"scripts/verify_{label}_inputs.py", "--seed", str(seed), "--output", "{output}"], gpu=False)
+    features = [f"scripts/{study.FEATURE_JOB}.py", "--output", "{output}"]
     for name in bindings:
         features.extend(("--binding", job_ref(name)))
-    yield job(c6.FEATURE_JOB, features, deps=bindings, gpu=False)
+    yield job(study.FEATURE_JOB, features, deps=bindings, gpu=False)
     evaluations = []
-    for arm, seed in c6.TRAININGS:
-        training, binding = c6.training_name(arm, seed), c6.binding_name(seed)
-        for role, dataset in c6.datasets().items():
-            name = c6.evaluation_name(arm, seed, role)
+    for arm, seed in study.TRAININGS:
+        training, binding = study.training_name(arm, seed), study.binding_name(seed)
+        for role, dataset in study.datasets().items():
+            name = study.evaluation_name(arm, seed, role)
             evaluations.append(name)
-            points = ",".join(f"{channel}:{snr:g}" for channel, snr in c6.SMOKE_POINTS[role])
-            yield job(name, ["scripts/evaluate_c6.py", "--arm", arm, "--seed", str(seed), "--role", role,
+            points = ",".join(f"{channel}:{snr:g}" for channel, snr in study.SMOKE_POINTS[role])
+            yield job(name, [f"scripts/evaluate_{label}.py", "--arm", arm, "--seed", str(seed), "--role", role,
                              "--dataset", ref(dataset), "--binding", job_ref(binding), "--feature-check",
-                             job_ref(c6.FEATURE_JOB), "--training", job_ref(training), "--device", "cuda:0",
+                             job_ref(study.FEATURE_JOB), "--training", job_ref(training), "--device", "cuda:0",
                              "--stop", "fixed", "--per-frame", "--output", "{output}"],
-                      deps=[training, binding, c6.FEATURE_JOB], resume="manifest.json",
-                      smoke=["--smoke", "--frames-per-point", str(c6.SMOKE_FRAMES), "--points", points])
-    checks = [c6.training_name(arm, seed) for arm, seed in c6.TRAININGS]
-    yield from reporting_jobs("{run}", deps=[*bindings, c6.FEATURE_JOB, *checks, *evaluations])
+                      deps=[training, binding, study.FEATURE_JOB], resume="manifest.json",
+                      smoke=["--smoke", "--frames-per-point", str(study.SMOKE_FRAMES), "--points", points])
+    checks = [study.training_name(arm, seed) for arm, seed in study.TRAININGS]
+    yield from reporting_jobs("{run}", deps=[*bindings, study.FEATURE_JOB, *checks, *evaluations], study=study)
 
 
-def fallback_graph():
-    main_run = ref(ROOT / c6.MAIN_RUN)
-    yield job(c6.QUALIFICATION_JOB, ["scripts/check_c6_gate_failure.py", "--main-run", main_run,
-                                     "--output", "{output}"], gpu=False)
-    yield from reporting_jobs(main_run, deps=[c6.QUALIFICATION_JOB], fallback=True)
+def fallback_graph(*, study=c6):
+    main_run = ref(ROOT / study.MAIN_RUN)
+    yield job(study.QUALIFICATION_JOB, [f"scripts/{study.QUALIFICATION_JOB}.py", "--main-run", main_run,
+                                        "--output", "{output}"], gpu=False)
+    yield from reporting_jobs(main_run, deps=[study.QUALIFICATION_JOB], fallback=True, study=study)
 
 
 def main():
@@ -63,7 +65,7 @@ def main():
         path = PIPELINES / f"{name}.toml"
         rendered = render(name, jobs, generator="scripts/generate_c6_pipelines.py", nrx=False)
         if args.check:
-            if not path.is_file() or path.read_text() != rendered:
+            if not path.is_file() or path.read_bytes() != rendered.encode("utf-8"):
                 parser.error(f"Out-of-date generated pipeline {path}")
         else:
             path.write_text(rendered)

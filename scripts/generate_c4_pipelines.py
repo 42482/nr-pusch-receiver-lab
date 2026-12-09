@@ -230,7 +230,7 @@ def main():
         path = PIPELINES / f"{name}.toml"
         rendered = render(name, jobs)
         if args.check:
-            if path.read_text() != rendered:
+            if path.read_bytes() != rendered.encode("utf-8"):
                 parser.error(f"Out-of-date generated pipeline {path}")
         else:
             path.write_text(rendered)

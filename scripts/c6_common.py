@@ -125,34 +125,43 @@ def report_inputs(main_run, failed=(), root=ROOT):
 
 
 def read_binding(directory, seed, *, root=ROOT):
+    weights = {
+        "m5_train": ("last.pt",), "b_import": ("b1/last.pt", "b1/manifest.json", "train_check.json"),
+        "c2_import": ("b1/last.pt", "b1/manifest.json", "train_check.json"),
+        "c3_import": ("training/last.pt", "training/manifest.json"),
+        "mob_train": ("last.pt",), "turbo_train": ("last.pt",),
+    }
+    files = [c4.archive(*weight_jobs(seed)[name], root=root) / file
+             for name, names in weights.items() for file in names]
+    return read_frozen_binding(directory, seed, "c6_frozen_inputs", root=root, archives=frozen_archives(seed),
+                               data_paths=datasets(root).values(), evaluations=frozen_evaluations(seed, root).values(),
+                               files=files)
+
+
+def read_frozen_binding(directory, seed, kind, *, root, archives, data_paths, evaluations, files):
     binding = shards.read_json(directory / "manifest.json")
+    label = kind.split("_", 1)[0].upper()
     if (binding["kind"], binding["status"], binding["seed"], binding["pairing"]) != (
-            "c6_frozen_inputs", "completed", seed, "exact"):
-        raise ValueError(f"Invalid C6 frozen binding for seed {seed}")
+            kind, "completed", seed, "exact"):
+        raise ValueError(f"Invalid {label} frozen binding for seed {seed}")
     artifacts = binding["artifacts"]
 
     def require(path, digest=None):
         actual = artifacts.get(str(path.relative_to(root)))
         if actual is None or (digest is not None and digest != actual):
-            raise ValueError(f"Incomplete C6 frozen binding for {path.name}")
+            raise ValueError(f"Incomplete {label} frozen binding for {path.name}")
 
     for relative, digest in artifacts.items():
         shards.verify_file(root, relative, digest)
-    for run, job in frozen_archives(seed):
+    for run, job in archives:
         require(root / "results/runs" / run / "state.json")
         require(c4.archive(run, job, root) / "manifest.json")
-    for name, files in {
-        "m5_train": ("last.pt",), "b_import": ("b1/last.pt", "b1/manifest.json", "train_check.json"),
-        "c2_import": ("b1/last.pt", "b1/manifest.json", "train_check.json"),
-        "c3_import": ("training/last.pt", "training/manifest.json"),
-        "mob_train": ("last.pt",), "turbo_train": ("last.pt",),
-    }.items():
-        for file in files:
-            require(c4.archive(*weight_jobs(seed)[name], root=root) / file)
-    for path in datasets(root).values():
+    for file in files:
+        require(file)
+    for path in data_paths:
         manifest = shards.read_json(path / "manifest.json")
         require(path / manifest["layout_file"], manifest["layout_sha256"])
-    for path in frozen_evaluations(seed, root).values():
+    for path in evaluations:
         require(path / "metrics.json")
         for entry in shards.read_json(path / "manifest.json")["per_frame"]:
             require(path / entry["path"], entry["sha256"])

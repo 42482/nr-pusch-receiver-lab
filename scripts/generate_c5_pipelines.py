@@ -66,7 +66,7 @@ def main():
         path = PIPELINES / f"{name}.toml"
         rendered = render(name, jobs, generator="scripts/generate_c5_pipelines.py", nrx=False)
         if args.check:
-            if not path.is_file() or path.read_text() != rendered:
+            if not path.is_file() or path.read_bytes() != rendered.encode("utf-8"):
                 parser.error(f"Out-of-date generated pipeline {path}")
         else:
             path.write_text(rendered)

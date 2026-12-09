@@ -77,8 +77,9 @@ def input_prefixes(directory, metadata, points, *, frames=c4.SMOKE_FRAMES):
     return results
 
 
-def verify_invariant(frozen, current, *, reference=c3.INVARIANT, arm=c3.INVARIANT, prefix_digests=None):
-    for point, ids in current.ids.items():
+def verify_invariant(frozen, current, *, reference=c3.INVARIANT, arm=c3.INVARIANT, prefix_digests=None, points=None):
+    for point in current.ids if points is None else points:
+        ids = current.ids[point]
         n = len(ids)
         expected = (frozen.digests if prefix_digests is None else prefix_digests)[point]
         if not np.array_equal(frozen.ids[point][:n], ids) or current.digests[point] != expected:

@@ -35,29 +35,31 @@ METRICS = {"b": SLOT_METRICS, "pilot7": SLOT_METRICS, "c2": (*COST_METRICS, A_WI
 FAMILY_COLUMNS = {"g0": "g0", "g1": "g1", "g2": "g2@3"}
 
 
-def read_candidate(directory, data, binding, training, arm, seed, role, *, smoke):
+def read_candidate(directory, data, binding, training, arm, seed, role, *, smoke, study=c6,
+                   column_error=ValueError):
     record, weight, digest = training
     metadata, dataset_sha = data
-    if dataset_sha != c6.dataset_digest(binding, role):
-        raise ValueError("C6 evaluation data changed after binding")
-    reference = c6.REFERENCES[role]
-    columns = c6.evaluation_columns(arm, seed, role, digest, nonfinite=weight is None)
-    points = c6.SMOKE_POINTS[role] if smoke else c6.formal_points(role, metadata)
+    label = study.MAIN_PIPELINE.split("_", 1)[0].upper()
+    if dataset_sha != study.dataset_digest(binding, role):
+        raise ValueError(f"{label} evaluation data changed after binding")
+    reference = study.REFERENCES[role]
+    columns = study.evaluation_columns(arm, seed, role, digest, nonfinite=weight is None)
+    points = study.SMOKE_POINTS[role] if smoke else study.formal_points(role, metadata)
     run = c4_analysis.read_eval(directory, data, columns, invariant=(reference,), smoke=smoke,
-                                points=points, prefix_frames=c6.SMOKE_FRAMES)
-    expected = (reference, *c6.logical_names(arm)) if weight is not None else (reference,)
+                                points=points, prefix_frames=study.SMOKE_FRAMES)
+    expected = (reference, *study.logical_names(arm)) if weight is not None else (reference,)
     if tuple(run.names) != expected:
-        raise ValueError(f"C6 receiver order or coverage differs for {arm}, seed {seed}, role {role}")
-    check_receiver(run.manifest, reference, c6.REFERENCE_SPECS[role])
+        raise column_error(f"{label} receiver order or coverage differs for {arm}, seed {seed}, role {role}")
+    check_receiver(run.manifest, reference, study.REFERENCE_SPECS[role])
     if weight is not None:
         kind = "b1-turbo" if arm == "g2" else "b1"
-        for index, name in enumerate(c6.logical_names(arm), 1):
-            c4_analysis.verify_b1(run, name, weight, slot=c6.SLOTS[role], source_layout=record["layout_id"],
+        for index, name in enumerate(study.logical_names(arm), 1):
+            c4_analysis.verify_b1(run, name, weight, slot=study.SLOTS[role], source_layout=record["layout_id"],
                                   kind=kind, round_index=index if arm == "g2" else None, trajectory=arm)
             if role == "pilot7":
                 actual = run.manifest["identity"]["receivers"][name]["pilot_source"]
-                if Path(actual).resolve() != c6.experiment_path(arm).resolve():
-                    raise ValueError(f"C6 checkpoint uses an unexpected pilot source for {arm}")
+                if Path(actual).resolve() != study.experiment_path(arm).resolve():
+                    raise ValueError(f"{label} checkpoint uses an unexpected pilot source for {arm}")
     return run
 
 

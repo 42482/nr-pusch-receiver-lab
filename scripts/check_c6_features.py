@@ -77,46 +77,46 @@ def compare_turbo_features(source, target, components, config):
     return {"ls_max_abs_difference": max(differences), "feedback_rounds_checked": 3}
 
 
-def check_features(binding_dirs):
-    bindings = [c6.read_binding(path, seed) for path, seed in zip(binding_dirs, c6.SEEDS, strict=True)]
-    seed_all(c6.SEEDS[0], "cpu")
-    datasets = c6.datasets()
+def check_features(binding_dirs, *, study=c6, comparator=None):
+    bindings = [study.read_binding(path, seed) for path, seed in zip(binding_dirs, study.SEEDS, strict=True)]
+    seed_all(study.SEEDS[0], "cpu")
+    datasets = study.datasets()
     observations, components, links, digests = [], [], [], {}
     for role in ("b", "pilot7"):
         directory = datasets[role]
         digest = shards.sha256(directory / "manifest.json")
-        if any(c6.dataset_digest(binding, role) != digest for binding in bindings):
+        if any(study.dataset_digest(binding, role) != digest for binding in bindings):
             raise ValueError("Feature dataset differs from the frozen bindings")
         metadata = shards.read_manifest(directory)
         link = link_from_dataset(metadata["system_config"])
-        if link.system.slot_number != c6.SLOTS[role]:
+        if link.system.slot_number != study.SLOTS[role]:
             raise ValueError("Feature dataset slot differs")
         links.append(link)
         component = build_pusch(link, "cpu")
         _check_layout(directory, metadata, component.adapter)
         components.append(component)
-        observations.append(read_observation(directory, metadata, c6.FEATURE_POINT, c6.FEATURE_FRAMES))
+        observations.append(read_observation(directory, metadata, study.FEATURE_POINT, study.FEATURE_FRAMES))
         digests[role] = digest
     verify_slot_override(links[0], components[0].adapter, links[1], components[1].adapter)
     require_same_bytes(observations[0].frame_ids, observations[1].frame_ids, "frame IDs")
     require_same_bytes(observations[0].no, observations[1].no, "noise variance")
     arms = {}
-    for arm in c6.ARMS:
-        experiment, _ = load_experiment(c6.experiment_path(arm))
-        compare = compare_turbo_features if arm == "g2" else compare_features
+    for arm in study.ARMS:
+        experiment, _ = load_experiment(study.experiment_path(arm))
+        compare = comparator or (compare_turbo_features if arm == "g2" else compare_features)
         arms[arm] = compare(*observations, components, experiment.model.outer)
-    return {"status": "completed", "kind": "c6_feature_check", "point": list(c6.FEATURE_POINT),
-            "frames": c6.FEATURE_FRAMES, "dataset_sha256": digests, "arms": arms}
+    return {"status": "completed", "kind": f"{study.MAIN_PIPELINE.split('_', 1)[0]}_feature_check",
+            "point": list(study.FEATURE_POINT), "frames": study.FEATURE_FRAMES, "dataset_sha256": digests, "arms": arms}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(*, study=c6, comparator=None, description=__doc__):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--binding", type=Path, action="append", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
-        output = output_path(args.output, *args.binding, *c6.datasets().values())
-        record = check_features(args.binding)
+        output = output_path(args.output, *args.binding, *study.datasets().values())
+        record = check_features(args.binding, study=study, comparator=comparator)
         with shards.empty_output(output):
             shards.write_json(output / "manifest.json", record)
     except (OSError, ValueError, KeyError, RuntimeError) as exc:

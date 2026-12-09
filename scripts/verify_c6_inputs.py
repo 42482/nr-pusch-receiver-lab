@@ -40,8 +40,7 @@ def read_frozen_evaluations(seed, data, root=ROOT):
     return runs
 
 
-def bind_weights(store, seed, layout, root):
-    paths = {name: c4.archive(*job, root=root) for name, job in c6.weight_jobs(seed).items()}
+def bind_m5_weight(store, seed, layout, paths, root):
     m5 = store.read(paths["m5_check"])
     check_formal(m5, seed)
     digest = m5["b1_last_sha256"]
@@ -51,7 +50,7 @@ def bind_weights(store, seed, layout, root):
             (origin["status"], origin["formal_training"], origin["seed"], origin["step"], origin["layout_id"],
              origin["last_checkpoint_sha256"]) != ("completed", True, seed, 40000, layout, digest)):
         raise ValueError("M5 training identity differs")
-    weights = {"b1": store.weights(paths["m5_train"] / "last.pt", digest, layout)}
+    weight = store.weights(paths["m5_train"] / "last.pt", digest, layout)
     for name in ("b_import", "c2_import"):
         directory = paths[name]
         imported = store.read(directory)
@@ -70,7 +69,12 @@ def bind_weights(store, seed, layout, root):
             or source_manifest != origin_sha or c3_manifest["files"]["training/manifest.json"] != origin_sha):
         raise ValueError("C3 A0 does not descend from the checked M5 checkpoint")
     store.bind(paths["c3_import"] / "training/manifest.json", origin_sha)
+    return weight
 
+
+def bind_weights(store, seed, layout, root):
+    paths = {name: c4.archive(*job, root=root) for name, job in c6.weight_jobs(seed).items()}
+    weights = {"b1": bind_m5_weight(store, seed, layout, paths, root)}
     inherited = store.read(paths["c4_binding"])
     if (inherited["kind"], inherited["status"], inherited["group"], inherited["seed"]) != (
             "c4_frozen_inputs", "completed", c6.TOPOLOGY, seed):

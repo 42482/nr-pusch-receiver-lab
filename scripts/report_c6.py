@@ -16,21 +16,22 @@ from scripts.analyze_c5 import evaluation_digests  # noqa: E402
 from scripts.check_c6_gate_failure import read_qualification  # noqa: E402
 
 
-def report(main_run, analysis, output, *, qualification=None):
+def report(main_run, analysis, output, *, qualification=None, study=c6, qualification_reader=read_qualification):
     from fm_receiver.evaluation.report import build_report
 
-    failed = [] if qualification is None else read_qualification(main_run, qualification)
-    evaluations = c6.report_inputs(main_run, failed)
+    failed = [] if qualification is None else qualification_reader(main_run, qualification)
+    evaluations = study.report_inputs(main_run, failed)
     output = output_path(output, *evaluations, analysis, *((main_run,) if qualification is not None else ()))
     manifest = shards.read_json(analysis / "manifest.json")
-    if (manifest["kind"] != "c6_analysis" or manifest["failed_gates"] != [list(pair) for pair in failed]
+    label = study.MAIN_PIPELINE.split("_", 1)[0]
+    if (manifest["kind"] != f"{label}_analysis" or manifest["failed_gates"] != [list(pair) for pair in failed]
             or manifest["report_evaluations"] != evaluation_digests(evaluations)):
-        raise ValueError("C6 report inputs differ from the verified analysis")
+        raise ValueError(f"{label.upper()} report inputs differ from the verified analysis")
     build_report(evaluations, output, wide=True, analyses=[analysis])
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(*, report_fn=report, description=__doc__):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--main-run", type=Path, required=True)
     parser.add_argument("--analysis", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -38,7 +39,7 @@ def main():
     args = parser.parse_args()
     prepare_cache(ROOT)
     try:
-        report(args.main_run, args.analysis, args.output, qualification=args.qualification)
+        report_fn(args.main_run, args.analysis, args.output, qualification=args.qualification)
     except (OSError, ValueError, KeyError, RuntimeError) as exc:
         parser.error(str(exc))
 

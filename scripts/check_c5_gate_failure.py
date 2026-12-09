@@ -46,7 +46,7 @@ def qualify(main_run):
     return qualify_gate_failures(main_run, c5, kind="c5_gate_fallback_qualification")
 
 
-def qualify_gate_failures(main_run, study, *, kind):
+def qualify_gate_failures(main_run, study, *, kind, verify_gate=None):
     main_run = main_run.resolve(strict=True)
     store = FrozenInputs()
     label = kind.split("_", 1)[0].upper()
@@ -69,8 +69,12 @@ def qualify_gate_failures(main_run, study, *, kind):
     for name, status in expected.items():
         if jobs[name]["status"] != status:
             raise ValueError(f"Unexpected main job status for {name}: expected {status}")
-    for arm, seed in failed:
-        check_failed_gate(main_run, arm, seed, jobs[study.training_name(arm, seed, "gate")], store, study=study)
+    if verify_gate is None:
+        for arm, seed in failed:
+            check_failed_gate(main_run, arm, seed, jobs[study.training_name(arm, seed, "gate")], store, study=study)
+    else:
+        for arm, seed in study.TRAININGS:
+            verify_gate(main_run, arm, seed, jobs[study.training_name(arm, seed, "gate")], store=store)
 
     inputs = study.analysis_inputs(main_run, failed)
     reports = study.report_inputs(main_run, failed)
