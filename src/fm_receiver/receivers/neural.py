@@ -70,7 +70,7 @@ class NeuralReceiverNetwork(nn.Module):
         if not self.feedback_rounds:
             raise ValueError("turbo_rounds requires a feedback-enabled network")
         self._check_observation(observation)
-        h, err = self._pilot_ls(observation)
+        h, err = self._outer_channel_estimate(observation)
         adapter = self.components.adapter
         neutral = self.feedback_features(observation.y.real.new_zeros(
             len(observation.y), adapter.num_tx, adapter.encoder.n))

@@ -75,10 +75,19 @@ def bind_m5_weight(store, seed, layout, paths, root):
 def bind_weights(store, seed, layout, root):
     paths = {name: c4.archive(*job, root=root) for name, job in c6.weight_jobs(seed).items()}
     weights = {"b1": bind_m5_weight(store, seed, layout, paths, root)}
+    inherited, controls = bind_c2_weights(store, seed, layout, paths)
+    if (inherited["weights"]["a0"]["sha256"], inherited["weights"]["a0"]["layout_id"]) != (
+            weights["b1"]["sha256"], layout):
+        raise ValueError("C4 A0 differs from the M5 checkpoint")
+    return weights | controls
+
+
+def bind_c2_weights(store, seed, layout, paths):
     inherited = store.read(paths["c4_binding"])
     if (inherited["kind"], inherited["status"], inherited["group"], inherited["seed"]) != (
             "c4_frozen_inputs", "completed", c6.TOPOLOGY, seed):
         raise ValueError("C4 control binding differs")
+    weights = {}
     for variant, arm in (("mob", "b1mob"), ("turbo", "b1t")):
         check_dir, train_dir = paths[f"{variant}_check"], paths[f"{variant}_train"]
         checked = store.read(check_dir)
@@ -99,43 +108,51 @@ def bind_weights(store, seed, layout, root):
         weights[arm] = store.weights(train_dir / "last.pt", digest, layout)
         store.bind(check_dir / "history.jsonl", checked["validation_history_sha256"])
         store.bind(train_dir / "history.jsonl", checked["validation_history_sha256"])
-    if (inherited["weights"]["a0"]["sha256"], inherited["weights"]["a0"]["layout_id"]) != (
-            weights["b1"]["sha256"], layout):
-        raise ValueError("C4 A0 differs from the M5 checkpoint")
-    return weights
+    return inherited, weights
 
 
-def verify_frozen(seed, root=ROOT):
-    store = FrozenInputs()
+def bind_completed_jobs(store, archives, root, *, label):
     states = {}
-    for run, job in c6.frozen_archives(seed):
+    for run, job in archives:
         if run not in states:
             states[run] = store.read(root / "results/runs" / run, "state.json")
         state = states[run]
         if (state["status"], state["formal"], state["smoke"], state["jobs"][job]["status"]) != (
                 "completed", True, False, "completed"):
-            raise ValueError(f"C6 input is not part of a completed formal run: {run}/{job}")
+            raise ValueError(f"{label} input is not part of a completed formal run: {run}/{job}")
+
+
+def bind_datasets(store, root, *, study, label):
     data = {}
-    for role, path in c6.datasets(root).items():
-        metadata, digest = data[role] = c4.read_dataset(path, c6.DATASET_CONFIGS[role])
-        if len(c6.formal_points(role, metadata)) != (84 if role == "c2" else 33):
-            raise ValueError(f"Unexpected C6 coverage for {role}")
+    for role, path in study.datasets(root).items():
+        metadata, digest = data[role] = c4.read_dataset(path, study.DATASET_CONFIGS[role])
+        if len(study.formal_points(role, metadata)) != (84 if role == "c2" else 33):
+            raise ValueError(f"Unexpected {label} coverage for {role}")
         store.bind(path / "manifest.json", digest)
         store.bind(path / metadata["layout_file"], metadata["layout_sha256"])
-    pairing = store.read(c4.archive(*c6.PAIRING_JOB, root=root))
+    pairing = store.read(c4.archive(*study.PAIRING_JOB, root=root))
     if c4.verify_pairing(pairing, data["b"], data["pilot7"], legacy=True) != "exact":
-        raise ValueError("C6 requires the exact C3 pairing record")
+        raise ValueError(f"{label} requires the exact C3 pairing record")
     if (data["c2"][0]["layout_id"] != data["b"][0]["layout_id"] or data["c2"][1] == data["b"][1]
             or data["c2"][0]["testset"]["seed_base"] == data["b"][0]["testset"]["seed_base"]):
         raise ValueError("C2 must use the source layout and a separate frozen draw")
+    return data
 
+
+def bind_evaluations(store, seed, data, root, *, study, round_diagnostics=False):
+    for name, path in study.frozen_evaluations(seed, root).items():
+        manifest = store.evaluation(path, data[study.FROZEN_ROLES[name]])
+        for entry in c6.frame_files(manifest, round_diagnostics=round_diagnostics):
+            store.bind(shards.verify_file(path, entry["path"], entry["sha256"]), entry["sha256"])
+
+
+def verify_frozen(seed, root=ROOT):
+    store = FrozenInputs()
+    bind_completed_jobs(store, c6.frozen_archives(seed), root, label="C6")
+    data = bind_datasets(store, root, study=c6, label="C6")
     layout = data["b"][0]["layout_id"]
     weights = bind_weights(store, seed, layout, root)
-    for name, path in c6.frozen_evaluations(seed, root).items():
-        manifest = store.evaluation(path, data[c6.FROZEN_ROLES[name]])
-        for entry in manifest["per_frame"]:
-            file = shards.verify_file(path, entry["path"], entry["sha256"])
-            store.bind(file, entry["sha256"])
+    bind_evaluations(store, seed, data, root, study=c6)
     runs = read_frozen_evaluations(seed, data, root)
     for name, column, slot in (("b", "b1", 0), ("c2_neural", "b1", 0), ("pilot7", "a0", 7)):
         analysis.verify_b1(runs[name], column, weights["b1"], slot=slot, source_layout=layout)

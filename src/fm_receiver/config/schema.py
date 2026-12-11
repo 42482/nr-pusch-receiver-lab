@@ -275,8 +275,10 @@ class OuterModelConfig:
             raise ValueError("B1-turbo requires three rounds, zero dropout and no channel readout")
         if self.input_features not in ("ls", "cdm-ls", "raw-ls", "pilot-symbols", "y-only"):
             raise ValueError(f"Unknown outer input_features: {self.input_features!r}")
-        if self.input_features != "ls" and (layout_version not in (None, 2) or self.feedback_rounds):
-            raise ValueError("Non-default input_features require layout_version=2 and no feedback_rounds")
+        if self.input_features != "ls" and layout_version not in (None, 2):
+            raise ValueError("Non-default input_features require layout_version=2")
+        if self.feedback_rounds and self.input_features not in ("ls", "raw-ls"):
+            raise ValueError("Non-default input_features other than raw-ls require no feedback_rounds")
         if type(self.zero_pilot_y) is not bool:
             raise ValueError("zero_pilot_y must be a bool")
         if self.zero_pilot_y and (layout_version not in (None, 2)

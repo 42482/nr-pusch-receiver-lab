@@ -52,10 +52,10 @@ def read_candidate(directory, data, binding, training, arm, seed, role, *, smoke
         raise column_error(f"{label} receiver order or coverage differs for {arm}, seed {seed}, role {role}")
     check_receiver(run.manifest, reference, study.REFERENCE_SPECS[role])
     if weight is not None:
-        kind = "b1-turbo" if arm == "g2" else "b1"
+        kind = study.receiver_kind(arm)
         for index, name in enumerate(study.logical_names(arm), 1):
             c4_analysis.verify_b1(run, name, weight, slot=study.SLOTS[role], source_layout=record["layout_id"],
-                                  kind=kind, round_index=index if arm == "g2" else None, trajectory=arm)
+                                  kind=kind, round_index=index if kind == "b1-turbo" else None, trajectory=arm)
             if role == "pilot7":
                 actual = run.manifest["identity"]["receivers"][name]["pilot_source"]
                 if Path(actual).resolve() != study.experiment_path(arm).resolve():

@@ -52,7 +52,7 @@ def snapshot(outer, observation):
 @torch.inference_mode()
 def compare_features(source, target, components, config):
     if (config.input_features, config.zero_pilot_y, config.noise_feature) != ("raw-ls", True, True):
-        raise ValueError("C7 feature check requires raw LS, masked pilot IQ and log-noise")
+        raise ValueError("Raw-LS feature check requires masked pilot IQ and log-noise")
     paired = []
     for observation, component in zip((source, target), components, strict=True):
         outer = OuterTransformer(component.adapter, config).eval()
@@ -63,11 +63,11 @@ def compare_features(source, target, components, config):
         pilot = outer.pilot_mask.any(0)
         require_same_bytes(y[..., ~pilot], unmasked_y[..., ~pilot], "data IQ across mask settings")
         if torch.count_nonzero(y[..., pilot]) or torch.count_nonzero(normalized_y[..., pilot]):
-            raise ValueError("H0 pilot IQ must be zero")
+            raise ValueError("Masked pilot IQ must be zero")
         raw_pilots = unmasked_y[..., pilot]
         if (not torch.all(raw_pilots != 0)
                 or not torch.all(unmasked_iq[..., pilot].square().sum(dim=1) > 0)):
-            raise ValueError("A2 pilot IQ must be present on every pilot RE")
+            raise ValueError("Unmasked pilot IQ must be present on every pilot RE")
         paired.append((y, scale2, normalized_y, side))
     for left, right, field in zip(*paired, ("masked y", "scale2", "normalized y", "pilot masks and log-noise"),
                                   strict=True):

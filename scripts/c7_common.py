@@ -38,6 +38,7 @@ datasets = c6.datasets
 binding_name = c6.binding_name
 evaluation_name = c6.evaluation_name
 logical_names = c6.logical_names
+receiver_kind = c6.receiver_kind
 training_names = c6.training_names
 dataset_digest = c6.dataset_digest
 evaluation_columns = c6.evaluation_columns

@@ -36,7 +36,7 @@ def evaluate_arm(arm, seed, role, dataset, binding_dir, feature_dir, training_di
     _, weight, check_digest = study.read_training(training_dir, arm, seed, smoke=smoke)
     specs = [ReceiverSpec(study.REFERENCES[role], **study.REFERENCE_SPECS[role])]
     if weight is not None:
-        kind = "b1-turbo" if arm == "g2" else "b1"
+        kind = study.receiver_kind(arm)
         override = {"pilot_override": True, "pilot_source": study.experiment_path(arm)} if role == "pilot7" else {}
         specs.append(ReceiverSpec(arm, kind, reference=weight["path"], checkpoint_sha256=weight["sha256"],
                                   **override))

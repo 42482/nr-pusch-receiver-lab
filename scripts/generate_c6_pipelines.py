@@ -57,18 +57,22 @@ def fallback_graph(*, study=c6):
     yield from reporting_jobs(main_run, deps=[study.QUALIFICATION_JOB], fallback=True, study=study)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def generate(study, build_main, build_fallback, *, generator, description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--check", action="store_true", help="Compare the TOMLs with the generator")
     args = parser.parse_args()
-    for name, jobs in ((c6.MAIN_PIPELINE, main_graph()), (c6.FALLBACK_PIPELINE, fallback_graph())):
+    for name, jobs in ((study.MAIN_PIPELINE, build_main()), (study.FALLBACK_PIPELINE, build_fallback())):
         path = PIPELINES / f"{name}.toml"
-        rendered = render(name, jobs, generator="scripts/generate_c6_pipelines.py", nrx=False)
+        rendered = render(name, jobs, generator=generator, nrx=False)
         if args.check:
             if not path.is_file() or path.read_bytes() != rendered.encode("utf-8"):
                 parser.error(f"Out-of-date generated pipeline {path}")
         else:
-            path.write_text(rendered)
+            path.write_bytes(rendered.encode("utf-8"))
+
+
+def main():
+    generate(c6, main_graph, fallback_graph, generator="scripts/generate_c6_pipelines.py", description=__doc__)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from fm_receiver.config import load_experiment
+from fm_receiver.config.schema import B1_TURBO_ROUNDS
 from fm_receiver.data import shards
 from fm_receiver.jobs.graph import output_path as job_output
 
@@ -14,6 +15,7 @@ from scripts.c5_common import read_staged_training, training_name
 ROOT = c4.ROOT
 TOPOLOGY = "u2r4"
 ARMS = ("g0", "g1", "g2")
+RECEIVER_KINDS = {"g0": "b1", "g1": "b1", "g2": "b1-turbo"}
 SEEDS = c4.SEEDS
 ROLES = ("b", "pilot7", "c2")
 SLOTS = {"b": 0, "pilot7": 7, "c2": 0}
@@ -99,8 +101,14 @@ def evaluation_name(arm, seed, role):
     return f"eval_{arm}_{role}_{seed}"
 
 
-def logical_names(arm):
-    return ("g2@1", "g2@2", "g2@3") if arm == "g2" else (arm,)
+def receiver_kind(arm, *, kinds=RECEIVER_KINDS):
+    return kinds.get(arm, "b1")
+
+
+def logical_names(arm, *, kinds=RECEIVER_KINDS):
+    if receiver_kind(arm, kinds=kinds) == "b1-turbo":
+        return tuple(f"{arm}@{index}" for index in range(1, B1_TURBO_ROUNDS + 1))
+    return (arm,)
 
 
 def training_names(arm, seed):
@@ -108,20 +116,21 @@ def training_names(arm, seed):
             *(evaluation_name(arm, seed, role) for role in ROLES)}
 
 
-def analysis_inputs(main_run, failed=()):
-    names = [FEATURE_JOB, *(binding_name(seed) for seed in SEEDS)]
+def analysis_inputs(main_run, failed=(), *, trainings=TRAININGS, feature_job=FEATURE_JOB):
+    names = [feature_job, *(binding_name(seed) for seed in SEEDS)]
     stopped = set(failed)
-    for arm, seed in TRAININGS:
+    for arm, seed in trainings:
         if (arm, seed) not in stopped:
             names.extend([training_name(arm, seed), *(evaluation_name(arm, seed, role) for role in ROLES)])
     return {name: job_output(main_run, name) for name in names}
 
 
-def report_inputs(main_run, failed=(), root=ROOT):
+def report_inputs(main_run, failed=(), root=ROOT, *, trainings=TRAININGS, frozen=None):
     stopped = set(failed)
+    frozen = frozen if frozen is not None else frozen_evaluations
     return ([job_output(main_run, evaluation_name(arm, seed, role))
-             for arm, seed in TRAININGS if (arm, seed) not in stopped for role in ROLES]
-            or [frozen_evaluations(seed, root)["slot0"] for seed in SEEDS])
+             for arm, seed in trainings if (arm, seed) not in stopped for role in ROLES]
+            or [frozen(seed, root)["slot0"] for seed in SEEDS])
 
 
 def read_binding(directory, seed, *, root=ROOT):
@@ -138,7 +147,15 @@ def read_binding(directory, seed, *, root=ROOT):
                                files=files)
 
 
-def read_frozen_binding(directory, seed, kind, *, root, archives, data_paths, evaluations, files):
+def frame_files(manifest, *, round_diagnostics=False):
+    for entry in manifest["per_frame"]:
+        yield entry
+        if round_diagnostics and "round_diagnostics" in entry:
+            yield entry["round_diagnostics"]
+
+
+def read_frozen_binding(directory, seed, kind, *, root, archives, data_paths, evaluations, files,
+                        round_diagnostics=False):
     binding = shards.read_json(directory / "manifest.json")
     label = kind.split("_", 1)[0].upper()
     if (binding["kind"], binding["status"], binding["seed"], binding["pairing"]) != (
@@ -163,7 +180,7 @@ def read_frozen_binding(directory, seed, kind, *, root, archives, data_paths, ev
         require(path / manifest["layout_file"], manifest["layout_sha256"])
     for path in evaluations:
         require(path / "metrics.json")
-        for entry in shards.read_json(path / "manifest.json")["per_frame"]:
+        for entry in frame_files(shards.read_json(path / "manifest.json"), round_diagnostics=round_diagnostics):
             require(path / entry["path"], entry["sha256"])
     return binding
 
@@ -173,8 +190,8 @@ def dataset_digest(binding, role, root=ROOT):
     return binding["artifacts"][str(relative)]
 
 
-def read_training(directory, arm, seed, *, smoke):
-    experiment, _ = load_experiment(experiment_path(arm))
+def read_training(directory, arm, seed, *, smoke, config_path=experiment_path):
+    experiment, _ = load_experiment(config_path(arm))
     return read_staged_training(directory, arm, seed, smoke=smoke, experiment=experiment)
 
 
@@ -193,7 +210,8 @@ def read_feature_check(directory, bindings):
     if (record["kind"] != "c6_feature_check" or record["status"] != "completed"
             or record["point"] != list(FEATURE_POINT) or record["frames"] != FEATURE_FRAMES
             or set(record["arms"]) != set(ARMS)
-            or record["arms"]["g2"].get("feedback_rounds_checked") != 3
+            or any(record["arms"][arm].get("feedback_rounds_checked") != B1_TURBO_ROUNDS
+                   for arm in ARMS if receiver_kind(arm) == "b1-turbo")
             or any(record["dataset_sha256"] != {role: dataset_digest(binding, role) for role in ("b", "pilot7")}
                    for binding in bindings)):
         raise ValueError("Feature check does not certify the C6 inputs and arms")

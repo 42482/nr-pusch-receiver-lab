@@ -81,7 +81,7 @@ def test_unmasked_turbo_baseline_identity_and_remaining_guards():
     assert masked.validate(layout_version=2) == masked
     with pytest.raises(ValueError):
         masked.validate(layout_version=1)
-    for change in ({"dropout": .1}, {"chest_readout": True}, {"feedback_rounds": 2}, {"input_features": "raw-ls"}):
+    for change in ({"dropout": .1}, {"chest_readout": True}, {"feedback_rounds": 2}):
         with pytest.raises(ValueError):
             replace(masked, **change).validate(layout_version=2)
     link = replace(exp.link, system=replace(exp.link.system, mcs_index=22))

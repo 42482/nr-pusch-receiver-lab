@@ -192,7 +192,7 @@ def bound_shape(lo, hi):
     return ("unbounded", "one_sided", "finite")[finite]
 
 
-def difference(estimates, seed, comparison, *, operands_present, smoke):
+def difference(estimates, seed, comparison, *, operands_present, smoke, label="C7"):
     definition = comparison.definition
     stats = [(sign, estimates[group, definition][0].get(arm)) for sign, group, arm in comparison.terms]
     count = min(estimates[group, definition][1] for _, group, _ in comparison.terms)
@@ -200,7 +200,7 @@ def difference(estimates, seed, comparison, *, operands_present, smoke):
                     comparison.number, comparison.a, comparison.b, stats, paired=True)
     missing = row["estimate_kind"] == "unavailable"
     if missing and operands_present and not smoke:
-        raise ValueError(f"Incomplete formal C7 metric {comparison.number} for seed {seed}")
+        raise ValueError(f"Incomplete formal {label} metric {comparison.number} for seed {seed}")
     if not operands_present:
         status = "no_weights"
     elif missing:

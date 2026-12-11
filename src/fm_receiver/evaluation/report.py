@@ -223,6 +223,7 @@ def build_report(directories, output, *, wide=False, analyses=()):
                  "c5_analysis": "C5 pilot IQ masking",
                  "c6_analysis": "C6 MCS 9 pilot IQ masking",
                  "c7_analysis": "C7 MCS 9 raw LS and pilot IQ masking",
+                 "c8_analysis": "C8 MCS 9 raw LS and pilot IQ masking for B1-mob and B1-turbo",
                  "nrx_long_analysis": "NRX training budget analysis",
                  "multi_mcs_analysis": "MCS 9, 16 and 22 comparison"}.get(manifest.get("kind"),
                                                                        "paired analysis and MD training checks")
