@@ -1,0 +1,17 @@
+effect,role,a,b,classification,reason
+P1,b/pilot7,j1@7,j1@0,observationally equivalent,
+P3,c2,j1,b1mob,observationally equivalent,
+P5,c2,j1,g1,improvement,
+P5,b,j1,g1,improvement,
+P1,b/pilot7,j2@1@7,j2@1@0,observationally equivalent,
+P3,c2,j2@1,b1t@1,inconclusive,interval crosses or touches zero outside the equivalence rule
+P5,c2,j2@1,g2@1,improvement,
+P5,b,j2@1,g2@1,improvement,
+P1,b/pilot7,j2@2@7,j2@2@0,observationally equivalent,
+P3,c2,j2@2,b1t@2,inconclusive,interval crosses or touches zero outside the equivalence rule
+P5,c2,j2@2,g2@2,improvement,
+P5,b,j2@2,g2@2,improvement,
+P1,b/pilot7,j2@3@7,j2@3@0,observationally equivalent,
+P3,c2,j2@3,b1t@3,inconclusive,interval crosses or touches zero outside the equivalence rule
+P5,c2,j2@3,g2@3,improvement,
+P5,b,j2@3,g2@3,improvement,
