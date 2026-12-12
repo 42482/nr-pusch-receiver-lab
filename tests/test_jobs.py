@@ -6,7 +6,9 @@ import fcntl
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -18,7 +20,7 @@ from fm_receiver.evaluation.artifacts import resolve_artifact
 from fm_receiver.jobs import implementation_hashes
 from fm_receiver.jobs import controller as jobs
 from fm_receiver.jobs.graph import load_pipeline, output_path
-from fm_receiver.jobs.transport import Transport, Worker
+from fm_receiver.jobs.transport import DEPLOY_SCOPE, Transport, Worker, build_deploy_snapshot
 from fm_receiver.jobs.worker import atomic_json, read_json, run_job
 from fm_receiver.paths import data_path
 from fm_receiver.runtime import prepare_cache
@@ -209,6 +211,437 @@ command = ["scripts/train.py", "{job:data_{seed}}/manifest.json", "{seed}", "{fo
         self.assertIn("b2=b2:checkpoint=@round1/joint_43", compare)
         self.assertIn(f"nrx=nrx:predictions={output_path(run, 'predict_43')}", compare)
         self.assertIn("training_seed=43", compare)
+
+
+class DeployTests(unittest.TestCase):
+    required = (
+        "pyproject.toml", "src/fm_receiver/__init__.py", "configs/screenrc",
+        "scripts/run_jobs.sh", "scripts/jobs.py", "scripts/setup_env.sh", "scripts/setup_nrx_env.sh",
+        "environments/main/environment.yml", "environments/main/requirements.lock.txt",
+        "environments/main/conda-linux-64.lock", "environments/nrx/conda-linux-64.lock",
+        "environments/nrx/requirements.lock.txt", "environments/nrx/upstream.json",
+    )
+
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory(dir=ROOT / ".cache/tmp")))
+        self.root = self.base / "checkout"
+        self.root.mkdir()
+        self.remote = self.base / "worker's directory"
+        self.log = self.base / "setup.log"
+        self.parent = self.root / ".cache/deploy"
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update({
+            "HOME": str(self.base), "XDG_CONFIG_HOME": str(self.base), "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CEILING_DIRECTORIES": str(self.base),
+        })
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        self.real_run = subprocess.run
+        self.git("init", "-q")
+        self.assertEqual(Path(self.git("rev-parse", "--absolute-git-dir")), self.root / ".git")
+        self.git("config", "user.name", "test")
+        self.git("config", "user.email", "test")
+        self.write(".gitignore", b"/.cache/\n.pytest_cache/\n.env\n/configs/workers.local.toml\n"
+                                 b"__pycache__/\n*.egg-info/\n*.pyc\n__pycache__old/\n*.egg-info.old/\n")
+        self.write("docs/x.md")
+        for name in self.required:
+            self.write(name)
+        (self.root / "scripts/run_jobs.sh").chmod(0o755)
+        self.sha = self.revision(".gitignore", "docs/x.md", *self.required)
+
+        # Only the target checks run in Bash, against a directory inside this fixture.
+        self.transport = Transport(self.root, Worker("worker", str(self.remote), host=""))
+        self.transport.shell = Mock(side_effect=lambda script: self.real_run(
+            ["bash", "-c", script], capture_output=True, text=True, check=True))
+        self.transport.copy = Mock()
+        self.install = Mock(return_value=subprocess.CompletedProcess([], 0))
+        self.git_run = Mock(wraps=self.real_run)
+        self.enterContext(patch.object(subprocess, "run", self.offline_run))
+
+    def offline_run(self, argv, **kwargs):
+        if argv[0] == "git":
+            return self.git_run(argv, **kwargs)
+        if argv[0] == "ssh":
+            return self.install(argv, **kwargs)
+        self.assertEqual(argv[0], "rsync")
+        self.assertNotIn("-e", argv)
+        return self.real_run(argv, **kwargs)
+
+    def git(self, *args):
+        return self.real_run(["git", "-C", str(self.root), *args], capture_output=True,
+                             text=True, check=True).stdout.strip()
+
+    def revision(self, *paths):
+        if paths:
+            self.git("update-index", "--add", "--remove", "--", *paths)
+        sha = self.git("commit-tree", self.git("write-tree"), "-m", "fixture")
+        self.git("update-ref", "HEAD", sha)
+        return sha
+
+    def write(self, name, content=b"data\n"):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        return path
+
+    def assert_rejected(self, message):
+        with self.assertRaisesRegex(RuntimeError, re.escape(message)) as error:
+            self.transport.deploy(self.log)
+        self.transport.shell.assert_not_called()
+        self.transport.copy.assert_not_called()
+        self.install.assert_not_called()
+        self.assertFalse(any((self.transport.root / ".cache/deploy").glob("*")))
+        report = {}
+        jobs._failure(report, error.exception, "deployment")
+        self.assertIsInstance(error.exception.args[0], str)
+        serialized = json.dumps(report)
+        self.assertEqual(json.loads(serialized)["error"], str(error.exception))
+        return serialized
+
+    def test_fixture_isolates_inherited_git_environment(self):
+        # Give the outer fixture a distinct HEAD, index and identity.
+        self.git("config", "user.name", "outer")
+        self.write("notes.md")
+        self.revision("notes.md")
+        outer = self.root / ".git"
+
+        def outer_state():
+            return (self.git("rev-parse", "HEAD"), (outer / "HEAD").read_bytes(),
+                    (outer / "index").read_bytes(), (outer / "config").read_bytes())
+
+        before = outer_state()
+        inherited = {"GIT_DIR": str(outer), "GIT_INDEX_FILE": str(outer / "index"),
+                     "GIT_WORK_TREE": str(self.root)}
+        with patch.dict(os.environ, inherited), patch.object(subprocess, "run", self.real_run):
+            inner = DeployTests()
+            try:
+                inner.setUp()
+                self.assertTrue(inherited.keys().isdisjoint(os.environ))
+                inner.transport.deploy(inner.log)
+                inner.install.assert_called_once()
+            finally:
+                inner.doCleanups()
+        self.assertEqual(outer_state(), before)
+
+    def test_snapshot_matches_commit_and_hashes(self):
+        names = ("configs/空 格.toml", "configs/#name", "configs/;name", "configs/a\tb\nc")
+        for name in names:
+            self.write(name, b"\x00\n\xff\n")
+        self.write(".gitattributes", b"configs/screenrc export-ignore\n")
+        sha = self.revision(".gitattributes", *names)
+        for name in ("notes.md", "private/secret.txt", ".env", ".pytest_cache/x",
+                     "src/sub/__pycache__/x.pyc", "src/sub/project.egg-info/info", "src/x.pyc",
+                     "configs/workers.local.toml"):
+            self.write(name)
+        self.git("config", "core.autocrlf", "true")
+        self.git("config", "tar.umask", "0077")
+        snapshot = self.base / "snapshot"
+        self.assertEqual(build_deploy_snapshot(self.root, snapshot), sha)
+        files = {str(p.relative_to(snapshot)) for p in snapshot.rglob("*") if p.is_file()}
+        self.assertEqual(files, set(self.required) | set(names))
+        self.assertEqual(implementation_hashes(snapshot), implementation_hashes(self.root))
+        for name in files:
+            self.assertEqual((snapshot / name).read_bytes(), (self.root / name).read_bytes())
+            self.assertEqual((snapshot / name).stat().st_mode & 0o777, 0o755 if name == "scripts/run_jobs.sh" else 0o644)
+        commands = [item.args[0][3:] for item in self.git_run.call_args_list]
+        self.assertIn(["diff", "--quiet", sha, "--", *DEPLOY_SCOPE], commands)
+        self.assertIn(["diff", "--cached", "--quiet", sha, "--", *DEPLOY_SCOPE], commands)
+        self.assertIn(["ls-tree", "-r", "-z", "--full-tree", sha, "--", *DEPLOY_SCOPE], commands)
+        self.assertIn(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all",
+                       "--ignored=matching", "--", *DEPLOY_SCOPE], commands)
+        self.assertEqual(commands.count(["cat-file", "--batch"]), 1)
+
+    def test_rejects_untracked_and_disallowed_ignored_files(self):
+        untracked = ("src/private/secret.txt", "configs/private/n.txt", "configs/sub/workers.local.toml")
+        ignored = ("scripts/.env", "src/__pycache__old/x", "src/pkg.egg-info.old/x")
+        for name in (*untracked, *ignored):
+            with self.subTest(name=name):
+                path = self.write(name)
+                self.assert_rejected("Unexpected working tree entry" if name in untracked else "Unexpected ignored entry")
+                path.unlink()
+                if name.startswith("src/"):
+                    path.parent.rmdir()
+
+    def test_rejects_modified_and_staged_files(self):
+        path = self.write("scripts/jobs.py", b"modified")
+        self.assert_rejected("Uncommitted changes")
+        self.git("update-index", "scripts/jobs.py")
+        path.write_bytes(b"data\n")
+        # The work tree matches HEAD again, but the index does not.
+        self.assert_rejected("Uncommitted changes")
+        self.git("update-index", "scripts/jobs.py")
+        self.write("configs/new.toml")
+        self.git("update-index", "--add", "configs/new.toml")
+        self.assert_rejected("Uncommitted changes")
+
+    def test_rejects_symlink_and_gitlink(self):
+        link = self.root / "configs/link"
+        link.symlink_to("screenrc")
+        self.revision("configs/link")
+        self.assert_rejected("regular files")
+        link.unlink()
+        (self.root / "configs/module").mkdir()
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{self.sha},configs/module")
+        self.revision("configs/link")
+        self.assert_rejected("regular files")
+
+    def test_rejects_tracked_exclusions(self):
+        for name in ("configs/file.tmp", "configs/example.tmp/settings.toml", "configs/sub/workers.local.toml",
+                     "src/workers.local.toml/example.py", "configs/__pycache__/file", "configs/pkg.egg-info/file"):
+            with self.subTest(name=name):
+                path = self.write(name)
+                self.revision(name)
+                self.assert_rejected("deployment exclusions")
+                path.unlink()
+                self.git("update-index", "--remove", name)
+
+    def test_rejects_missing_required_files(self):
+        for name in self.required:
+            with self.subTest(name=name):
+                (self.root / name).unlink()
+                self.revision(name)
+                self.assertEqual(self.git("status", "--porcelain"), "")
+                self.assert_rejected("Missing required deployment files: " + name)
+                self.write(name)
+                self.git("update-index", "--add", name)
+
+    def test_rejects_unhashed_file_and_hash_mismatches(self):
+        extra = self.write("src/data.json")
+        self.revision("src/data.json")
+        self.assert_rejected("hashed file sets differ")
+        extra.unlink()
+        self.revision("src/data.json")
+        cache = self.write("configs/__pycache__/x.pyc")
+        self.assert_rejected("working tree hashes differ")
+        cache.unlink()
+        self.git("config", "core.autocrlf", "true")
+        script = self.root / "scripts/jobs.py"
+        script.unlink()
+        self.git("checkout-index", "-u", "--", "scripts/jobs.py")
+        self.assertEqual(script.read_bytes(), b"data\r\n")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assert_rejected("working tree hashes differ")
+
+    def test_rejects_wrong_git_root_and_missing_git(self):
+        self.transport.root = self.base / "non-git"
+        self.assert_rejected("git rev-parse failed")
+        self.transport.root = self.root / "subdir"
+        self.assert_rejected("Git top-level")
+        self.transport.root = self.root
+        with tempfile.TemporaryDirectory(dir=self.base) as empty, patch.dict(os.environ, PATH=empty):
+            self.assert_rejected("Cannot build deployment snapshot")
+
+    def test_rejects_git_timeout_and_diff_errors(self):
+        root = "/fixture/checkout"
+        argv = ["git", "-C", root, "rev-parse", "--show-toplevel"]
+        self.git_run.side_effect = subprocess.TimeoutExpired(argv, 60, output=b"partial-output", stderr=b"git-stderr")
+        message = "git rev-parse timed out after 60s"
+        serialized = self.assert_rejected(message)
+        self.assertEqual(json.loads(serialized)["error"], message)
+        for value in (root, "partial-output", "git-stderr"):
+            self.assertNotIn(value, serialized)
+
+        def fail_diff(argv, **kwargs):
+            if "diff" in argv and ("--cached" in argv) == cached:
+                return subprocess.CompletedProcess(argv, 128, stderr=b"failed")
+            return self.real_run(argv, **kwargs)
+
+        self.git_run.side_effect = fail_diff
+        for cached in (False, True):
+            with self.subTest(cached=cached):
+                self.assert_rejected("git diff failed with exit code 128")
+
+    def change_git_output(self, argument, change):
+        def run(argv, **kwargs):
+            result = self.real_run(argv, **kwargs)
+            if argument in argv:
+                result.stdout = change(result.stdout)
+            return result
+
+        self.git_run.side_effect = run
+
+    def test_rejects_invalid_sha_status_and_tree_paths(self):
+        self.change_git_output("HEAD^{commit}", lambda _: b"a" * 64 + b"\n")
+        self.assert_rejected("SHA-1 repository")
+        for status, message in ((b"?? src/file.pyc\0", "working tree entry"),
+                                (b"!!xsrc/file.pyc\0", "working tree entry"),
+                                (b"!! src/file.pyc", "Truncated")):
+            with self.subTest(status=status):
+                self.change_git_output("status", lambda _: status)
+                self.assert_rejected(message)
+        self.change_git_output("ls-tree", lambda output: output.replace(b" blob ", b" tree ", 1))
+        self.assert_rejected("regular files")
+        for path in (b"/src/x", b"src//x", b"src/./x", b"configs/../x", b"docs/x.md"):
+            with self.subTest(path=path):
+                self.change_git_output("ls-tree", lambda output: output.replace(b"configs/screenrc", path))
+                self.assert_rejected("Invalid path")
+
+    def test_rejects_corrupt_blob_batch(self):
+        def signed_size(output, sign):
+            header, body = output.split(b"\n", 1)
+            prefix, size = header.rsplit(b" ", 1)
+            return prefix + b" " + sign + size + b"\n" + body
+
+        def flip_content_bit(output):
+            header, body = output.split(b"\n", 1)
+            self.assertGreater(int(header.rsplit(b" ", 1)[1]), 0)
+            return header + b"\n" + bytes([body[0] ^ 1]) + body[1:]
+
+        changes = {
+            "missing": lambda out: out[:40] + b" missing\n",
+            "oid": lambda out: b"0" * 40 + out[40:],
+            "type": lambda out: out.replace(b" blob ", b" tree ", 1),
+            "negative": lambda out: signed_size(out, b"-"),
+            "nondecimal": lambda out: signed_size(out, b"+"),
+            "truncated": lambda out: out[:-2],
+            "terminator": lambda out: out[:-1] + b"x",
+            "trailing": lambda out: out + b"x",
+            "checksum": flip_content_bit,
+        }
+        for case, change in changes.items():
+            with self.subTest(case=case):
+                self.change_git_output("cat-file", change)
+                self.assert_rejected("checksum mismatch" if case == "checksum" else "git cat-file")
+
+    def test_snapshot_storage_is_confined_and_exclusive(self):
+        with patch("fm_receiver.paths.DATA_ROOT", self.remote):
+            self.assert_rejected("Cannot create deployment snapshot")
+        self.assertFalse(self.parent.exists())
+        snapshot = self.base / "snapshot"
+        snapshot.mkdir()
+        (snapshot / "configs").symlink_to(self.base)
+        with self.assertRaisesRegex(RuntimeError, "escapes snapshot"):
+            build_deploy_snapshot(self.root, snapshot)
+        self.assertFalse((self.base / "screenrc").exists())
+        (snapshot / "configs").unlink()
+        (snapshot / "configs").mkdir()
+        existing = snapshot / "configs/screenrc"
+        existing.write_bytes(b"original")
+        with self.assertRaises(RuntimeError):
+            build_deploy_snapshot(self.root, snapshot)
+        self.assertEqual(existing.read_bytes(), b"original")
+        existing.unlink()
+        (snapshot / "notes.md").touch()
+        with self.assertRaisesRegex(RuntimeError, "Snapshot file set differs"):
+            build_deploy_snapshot(self.root, snapshot)
+
+    def test_first_deploy_checks_modes_and_copy_arguments(self):
+        self.assertFalse(self.parent.exists())
+
+        def inspect(source, destination, **kwargs):
+            path = Path(source)
+            self.assertTrue((self.remote / ".fmrx-worker").is_file())
+            self.assertTrue(path.exists())
+            if path.name == "scripts":
+                self.assertEqual((path / "run_jobs.sh").stat().st_mode & 0o777, 0o755)
+                self.assertEqual((path / "jobs.py").stat().st_mode & 0o777, 0o644)
+
+        self.transport.copy.side_effect = inspect
+        previous = os.umask(0o077)
+        try:
+            self.transport.deploy(self.log)
+        finally:
+            os.umask(previous)
+        self.transport.shell.assert_called_once()
+        calls = self.transport.copy.call_args_list
+        snapshot = Path(calls[0].args[0]).parent
+        self.assertEqual(snapshot.parent, self.parent)
+        expected = [call(str(snapshot / name) + "/", str(self.remote / name) + "/",
+                         excludes=("__pycache__/", "*.egg-info/", "/workers.local.toml"),
+                         delete=True, checksum=True) for name in ("src", "scripts", "configs", "environments")]
+        expected.append(call(snapshot / "pyproject.toml", self.remote / "pyproject.toml", checksum=True))
+        self.assertEqual(calls, expected)
+        self.install.assert_called_once()
+        self.assertIn("bash scripts/setup_env.sh", self.install.call_args.args[0][-1])
+        self.assertFalse(snapshot.exists())
+
+    def assert_target_rejected(self):
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            self.transport.deploy(self.log)
+        self.assertEqual(error.exception.returncode, 2)
+        self.transport.copy.assert_not_called()
+        self.install.assert_not_called()
+        self.assertFalse(any(self.parent.iterdir()))
+
+    def test_rejects_symlinked_worker_root(self):
+        managed = self.base / "managed"
+        self.remote.symlink_to(managed)
+        with self.subTest(target="dangling"):
+            self.assert_target_rejected()
+        managed.mkdir()
+        (managed / ".fmrx-worker").touch()
+        with self.subTest(target="managed"):
+            self.assert_target_rejected()
+
+    def test_rejects_unsafe_worker_targets_before_copy(self):
+        for name in ("src", "scripts", "configs", "environments", "pyproject.toml", ".fmrx-worker"):
+            directory = name not in ("pyproject.toml", ".fmrx-worker")
+            for kind in ("link", "dangling", "wrong type", "missing marker"):
+                if kind == "missing marker" and name != ".fmrx-worker":
+                    continue
+                with self.subTest(name=name, kind=kind), tempfile.TemporaryDirectory(dir=self.base) as tmp:
+                    root = Path(tmp)
+                    self.transport.worker.root = tmp
+                    if name != ".fmrx-worker":
+                        (root / ".fmrx-worker").touch()
+                    path = root / name
+                    if kind == "link":
+                        path.symlink_to(self.root if directory else self.root / "pyproject.toml")
+                    elif kind == "dangling":
+                        path.symlink_to("missing")
+                    elif kind == "wrong type":
+                        if directory:
+                            path.touch()
+                        else:
+                            path.mkdir()
+                    self.assert_target_rejected()
+
+    def test_cleans_snapshot_on_copy_and_install_failures(self):
+        self.transport.copy.side_effect = OSError("copy failed")
+        with self.assertRaisesRegex(OSError, "copy failed"):
+            self.transport.deploy(self.log)
+        self.install.assert_not_called()
+        self.assertFalse(any(self.parent.iterdir()))
+        self.transport.copy.side_effect = None
+        self.install.return_value.returncode = 1
+        with self.assertRaisesRegex(RuntimeError, "environment setup failed"):
+            self.transport.deploy(self.log)
+        self.assertFalse(any(self.parent.iterdir()))
+
+    def test_local_rsync_mirrors_snapshot_with_checksum(self):
+        local = Transport(self.root, Worker("local", str(self.remote)))
+        keep = ("src/__pycache__/x.pyc", "src/pkg.egg-info/info", "src/cache.tmp",
+                "configs/workers.local.toml", "docs/old.md")
+        remove = ("src/old.py", "scripts/old", "configs/sub/workers.local.toml", "environments/nrx/old.lock")
+        for name in (*keep, *remove, ".fmrx-worker", "pyproject.toml"):
+            path = self.remote / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+
+        def mirror(source, destination, **kwargs):
+            if Path(source).name == "scripts":
+                original = Path(source) / "run_jobs.sh"
+                stale = Path(destination) / "run_jobs.sh"
+                stale.write_bytes(b"stale")
+                self.assertEqual(stale.stat().st_size, original.stat().st_size)
+                os.utime(stale, ns=(original.stat().st_atime_ns, original.stat().st_mtime_ns))
+            local.copy(source, destination, **kwargs)
+
+        self.transport.copy.side_effect = mirror
+        self.transport.deploy(self.log)
+        for name in keep:
+            self.assertTrue((self.remote / name).is_file(), name)
+        for name in remove:
+            self.assertFalse((self.remote / name).exists(), name)
+        script = self.remote / "scripts/run_jobs.sh"
+        self.assertEqual(script.read_bytes(), b"data\n")
+        self.assertEqual(script.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(implementation_hashes(self.remote), implementation_hashes(self.root))
+
+    def test_ordinary_copy_omits_checksum(self):
+        local = Transport(self.root, Worker("local", str(self.remote)))
+        with patch.object(subprocess, "run") as run:
+            local.copy(self.root / "docs/x.md", self.base / "x.md")
+        self.assertNotIn("--checksum", run.call_args.args[0])
 
 
 class ExecutionTests(unittest.TestCase):

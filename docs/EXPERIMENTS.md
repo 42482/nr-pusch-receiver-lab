@@ -126,8 +126,12 @@ bash scripts/run_jobs.sh resume    --pipeline configs/pipelines/round1.toml --ru
 - `status` 会列出 `unknown` 任务对应的节点和 Screen 会话。人工检查会话后，可用 `resume --reset-unknown` 重试这些任务，并在 `state.json` 留下记录。
 - `--smoke` 用各任务的 `smoke_args` 把规模缩到秒级，最终状态为 `diagnostic_completed`，产物标记为非正式，不能作为验收。
 - 多机：复制 `configs/workers.example.toml` 为 `configs/workers.local.toml`（Git 忽略），填写节点地址、项目目录与 GPU 数。
-  缺省时只用当前机器。远端主环境由 `prepare` 部署；NRX 环境需在节点上预先用 `setup_nrx_env.sh` 安装，未安装的节点不会被分配 NRX 任务。
+  缺省时只用当前机器。远端主环境由 `prepare` 部署。NRX 环境需在节点上预先用 `setup_nrx_env.sh` 安装，未安装的节点不会被分配 NRX 任务。
   连接使用系统 SSH 与项目内的连接复用 socket，不保存密码。
+  远端 worker 只部署当前 Git 提交中的 `src/`、`scripts/`、`configs/`、`environments/` 和 `pyproject.toml`。
+  这些路径的工作区和暂存区须与该提交一致。只允许 Git 已忽略的 `__pycache__`、`*.egg-info`、`*.pyc` 和 `configs/workers.local.toml` 作为额外条目，且源码哈希仍须与快照一致。
+  本地检查未通过时，该 worker 在部署任何文件之前失败，控制器仍可将任务分配给可用的本地 worker。
+  四个受管目录按镜像同步，会自动删除多余文件，但保留 `__pycache__`、`*.egg-info`、`*.tmp` 以及各镜像目录根下的 `workers.local.toml`。部署范围外的旧文件保留。
 - 使用远端 worker 时，运行目录须在 checkout 根目录内。流水线的实验、测试集和系统配置位于 checkout 的 `configs/` 中，由源码一致性检查覆盖。
 
 ## 5. 增加一个实验
